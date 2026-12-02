@@ -16,13 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
@@ -37,7 +37,7 @@ jobs:
           read -r -a options <<<"$MODEL_OPTIONS"
           node web/scripts/fetch-speech-models.mjs speech-models --languages=en,de,da,sv "${options[@]}"
       - id: models
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: speech-models
           key: speech-models-${{ hashFiles('speech-models/models.json') }}
@@ -47,7 +47,7 @@ jobs:
           CHROME: google-chrome
           SPEECH_MODEL_DIR: speech-models
       - if: always() && steps.models.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: speech-models
           key: speech-models-${{ hashFiles('speech-models/models.json') }}
