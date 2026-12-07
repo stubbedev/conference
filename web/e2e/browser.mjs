@@ -9,7 +9,7 @@ import { join } from 'node:path'
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-export const STILL_SCREEN = Object.freeze({ stops: 'stops', repeats: 'repeats' })
+export const STILL_SCREEN = Object.freeze({ refreshes: 'refreshes', repeats: 'repeats' })
 
 export function findChrome() {
   for (const name of ['google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser']) {
@@ -140,7 +140,7 @@ export async function launchChrome(chrome, idx, dir, extraArgs = [], { headless 
   await cdp.send('Network.enable', {}, sessionId)
   return {
     proc,
-    stillScreen: STILL_SCREEN.stops,
+    stillScreen: STILL_SCREEN.refreshes,
     cdp,
     sessionId,
     browser: product,

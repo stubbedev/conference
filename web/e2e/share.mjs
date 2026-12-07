@@ -45,19 +45,16 @@ export const shareMode = (mode) => {
 
 const SCROLL_PX_PER_FRAME = 12
 
-// How long the stand-in keeps delivering its picture after the capture
-// starts, however still: the call has to attach an encoder before a frame
-// can reach anyone, and a frame delivered before that is lost.
-const CAPTURE_START_MS = 2000
+export const STILL_REFRESH_MS = Object.freeze({ [STILL_SCREEN.refreshes]: 1000, [STILL_SCREEN.repeats]: 0 })
 
 // The share is a canvas handed out where getDisplayMedia would hand out a
 // screen; everything after the picker is the call's own path. Like a
-// screen it shows a picture from the start, whatever the mode. A still
-// one repeats the same picture until CAPTURE_START_MS has passed, and
-// for as long as it stays still where the presenter's own capturer
-// repeats it (stillScreen in browser.mjs).
+// screen it shows a picture from the start, whatever the mode, and keeps
+// delivering a still one as often as the presenter's own capturer does
+// (stillScreen in browser.mjs).
 export const fakeDisplay = (stillScreen) => {
-  if (!Object.values(STILL_SCREEN).includes(stillScreen)) throw new Error(`unknown still screen capture ${stillScreen}`)
+  const refreshMs = STILL_REFRESH_MS[stillScreen]
+  if (refreshMs === undefined) throw new Error(`unknown still screen capture ${stillScreen}`)
   return `(() => {
   window.__shareMode = 'typing'
   navigator.mediaDevices.getDisplayMedia = async () => {
@@ -70,9 +67,12 @@ export const fakeDisplay = (stillScreen) => {
     const text = (index) => Array.from({ length: 14 }, (_, k) => words[(index * 7 + k * 5 + ((index * k) % 11)) % words.length]).join(' ')
     let frame = 0
     let offset = 0
+    let drawnAt = -Infinity
     const draw = () => {
       const mode = window.__shareMode
-      if (mode === 'still' && ${stillScreen === STILL_SCREEN.stops} && performance.now() - startedAt > ${CAPTURE_START_MS}) return
+      const now = performance.now()
+      if (mode === 'still' && now - drawnAt < ${refreshMs}) return
+      drawnAt = now
       if (mode === 'scrolling') offset += ${SCROLL_PX_PER_FRAME}
       ctx.fillStyle = '#fff'
       ctx.fillRect(0, 0, canvas.width, canvas.height)
@@ -86,7 +86,6 @@ export const fakeDisplay = (stillScreen) => {
       }
       if (mode !== 'still') frame++
     }
-    const startedAt = performance.now()
     setInterval(draw, 16)
     return canvas.captureStream(60)
   }

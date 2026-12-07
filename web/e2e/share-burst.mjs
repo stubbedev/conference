@@ -32,7 +32,7 @@ import { createRoom, evalJs, findChrome, findFirefox, joinRoom, launchChrome, la
 import { buildServer, parseArgs, serverEnv, startServer } from './server.mjs'
 import { SCREEN_LAYER_RIDS, SCREEN_SHARE_FLUID_MAX_BITRATE } from '../src/lib/encodings.ts'
 import { DROPPED_FRAMES_LIMIT, LOST_PACKETS_LIMIT } from '../src/lib/quality.ts'
-import { clickButtonByTitle, fakeDisplay, remoteScreen, SHARE_WIDTH, shareMode, shareReceiveCounters, shareSendCounters } from './share.mjs'
+import { clickButtonByTitle, fakeDisplay, remoteScreen, SHARE_WIDTH, shareMode, shareReceiveCounters, shareSendCounters, shareState } from './share.mjs'
 
 const args = parseArgs(process.argv.slice(2))
 const cycles = Number(args.cycles ?? 5)
@@ -43,7 +43,7 @@ const firefoxBinary = skipFirefox ? null : (args.firefox ?? process.env.FIREFOX 
 const PHASE_SECONDS = 3
 const WARMUP_SECONDS = 5
 
-const [, FLUID] = SCREEN_LAYER_RIDS
+const [SLOW, FLUID] = SCREEN_LAYER_RIDS
 
 // The presenter's fastest burst must reach this many frames a second:
 // it is the fluid encoding that is sent, not the slow one. How fast each
@@ -257,12 +257,18 @@ function summarize({ rows, end }) {
 const estimateMbps = (bps) => (bps.length ? (mean(bps) / 1e6).toFixed(1) : 'unknown')
 const minEstimateMbps = (bps) => (bps.length ? (Math.min(...bps) / 1e6).toFixed(1) : 'unknown')
 
+const FIRST_FRAME_SLOW_FRAMES = 10
+
 // The share's estimate over its first seconds, sampled from its first
 // frame on: a share that starts on a still screen sends a few frames and
-// then nothing, and its estimate must still start high rather than climb.
+// then hardly any, and its estimate must still start high rather than climb.
 async function startingEstimates(label, presenter) {
-  const sending = await waitFor(presenter, shareSendCounters, (v) => (v?.layers[FLUID]?.bytes ?? 0) > 0, 30000)
-  if (!sending.ok) throw new Error(`${label}: the share never sent its first frame`)
+  const fluidSent = (v) => (v?.layers[FLUID]?.bytes ?? 0) > 0
+  const slowEncoded = (v) => v?.layers[SLOW]?.encoded ?? 0
+  const sending = await waitFor(presenter, shareSendCounters, (v) => fluidSent(v) || slowEncoded(v) >= FIRST_FRAME_SLOW_FRAMES, 30000)
+  if (!fluidSent(sending.value)) {
+    throw new Error(`${label}: the share sent nothing of its ${FLUID} encoding while its ${SLOW} encoding encoded ${slowEncoded(sending.value)} frames: ${JSON.stringify(await evalJs(presenter, shareState))}`)
+  }
   const ssrc = sending.value.layers[FLUID].ssrc
   const start = Date.now()
   const samples = []
