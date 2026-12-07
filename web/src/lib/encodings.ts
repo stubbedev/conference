@@ -164,13 +164,16 @@ export function relayerParameters(
   }
 }
 
-export function demandParameters(parameters: RTCRtpSendParameters, active: readonly boolean[]): RTCRtpSendParameters {
-  return {
-    ...parameters,
-    encodings: parameters.encodings.map((encoding) => {
-      const index = LAYER_RIDS.findIndex((rid) => rid === encoding.rid)
-      const wanted = active[index]
-      return index < 0 || wanted === undefined ? encoding : { ...encoding, active: wanted }
-    }),
-  }
+function demandedActive(encoding: RTCRtpEncodingParameters, active: readonly boolean[]): boolean | undefined {
+  const index = LAYER_RIDS.findIndex((rid) => rid === encoding.rid)
+  return index < 0 ? undefined : active[index]
+}
+
+export function demandParameters(parameters: RTCRtpSendParameters, active: readonly boolean[]): RTCRtpSendParameters | null {
+  const encodings = parameters.encodings.map((encoding) => {
+    const wanted = demandedActive(encoding, active)
+    return wanted === undefined || wanted === (encoding.active ?? true) ? encoding : { ...encoding, active: wanted }
+  })
+  if (encodings.every((encoding, index) => encoding === parameters.encodings[index])) return null
+  return { ...parameters, encodings }
 }

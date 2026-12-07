@@ -620,8 +620,11 @@ export class RoomClient {
     void this.retune(sender, 'pausing and resuming simulcast layers', (parameters) => demandParameters(parameters, active))
   }
 
-  private retune(sender: RTCRtpSender, doing: string, change: (parameters: RTCRtpSendParameters) => RTCRtpSendParameters): Promise<void> {
-    const next = this.retuning.then(() => sender.setParameters(change(sender.getParameters())))
+  private retune(sender: RTCRtpSender, doing: string, change: (parameters: RTCRtpSendParameters) => RTCRtpSendParameters | null): Promise<void> {
+    const next = this.retuning.then(() => {
+      const changed = change(sender.getParameters())
+      return changed ? sender.setParameters(changed) : undefined
+    })
     this.retuning = next.catch((err: unknown) => console.warn(`sfu: ${doing}`, err))
     return this.retuning
   }
