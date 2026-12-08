@@ -227,7 +227,7 @@ export default function Room() {
           name={displayName}
           mic={controls.mic}
           cam={controls.cam}
-          blur={devicePrefs.blur}
+          blur={media.blur}
           canBlur={canBlur}
           onNameChange={setDisplayName}
           onToggleMic={toggleMic}
@@ -309,7 +309,7 @@ export default function Room() {
         micAvailable={media.micAvailable}
         camAvailable={media.camAvailable}
         share={shareState(controls.sharing, shareStarting)}
-        blur={devicePrefs.blur}
+        blur={media.blur}
         canBlur={canBlur}
         onBlur={media.onToggleBlur}
         chatOpen={panel.chatOpen}

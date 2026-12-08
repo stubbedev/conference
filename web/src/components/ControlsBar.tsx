@@ -21,10 +21,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Hint } from '@/components/Hint'
 import { MeetingClock } from '@/components/MeetingClock'
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { blurToggleLabel } from '@/hooks/media'
 import type { ShareState } from '@/hooks/screen-share'
 import { shortcutKey } from '@/hooks/shortcuts'
 import { unreadBadge } from '@/hooks/side-panel'
+import { blurToggleLabel, type BlurState } from '@/lib/blur-state'
 import { cn } from '@/lib/utils'
 
 interface ControlsBarProps {
@@ -34,7 +34,7 @@ interface ControlsBarProps {
   micAvailable: boolean
   camAvailable: boolean
   share: ShareState
-  blur: boolean
+  blur: BlurState
   canBlur: boolean
   onBlur: () => void
   peopleCount: number
@@ -258,8 +258,8 @@ export const ControlsBar = memo(function ControlsBar({
                   {SETTINGS_LABEL}
                 </DropdownMenuItem>
                 {canBlur && (
-                  <DropdownMenuItem onSelect={onBlur} disabled={!cam}>
-                    <Contrast />
+                  <DropdownMenuItem onSelect={onBlur} disabled={!cam} aria-busy={blur === 'starting'}>
+                    {blur === 'starting' ? <Loader2 className="animate-spin" /> : <Contrast />}
                     {blurLabel}
                   </DropdownMenuItem>
                 )}

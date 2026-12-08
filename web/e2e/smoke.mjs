@@ -39,6 +39,7 @@ import {
   waitForCall,
 } from './browser.mjs'
 import { buildServer, parseArgs, serverEnv, startServer } from './server.mjs'
+import { blurToggleLabel } from '../src/lib/blur-state.ts'
 import { LAYER_RIDS, SCREEN_LAYER_RIDS } from '../src/lib/encodings.ts'
 import {
   clickButtonByTitle,
@@ -179,6 +180,33 @@ const previewSharpness = `(() => {
   return energy / (canvas.width * canvas.height)
 })()`
 
+const BLUR_LABELS = { off: blurToggleLabel('off'), blurring: blurToggleLabel('on') }
+
+const previewBlurState = `(() => {
+  const toasts = [...document.querySelectorAll('[data-sonner-toast]')].map((toast) => toast.textContent.trim())
+  const control = (label) => document.querySelector(\`button[aria-label="\${label}"]\`)
+  const on = control(${JSON.stringify(BLUR_LABELS.blurring)})
+  if (on) return { state: on.getAttribute('aria-busy') === 'true' ? 'starting' : 'on', toasts }
+  return { state: control(${JSON.stringify(BLUR_LABELS.off)}) ? 'off' : 'missing', toasts }
+})()`
+
+const BLUR_CLICK_CAP_MS = 10000
+const BLUR_START_CAP_MS = 180000
+const PREVIEW_SETTLE_FRAMES = 3
+const PREVIEW_FRAME_CAP_MS = 30000
+
+const settledPreviewSharpness = `new Promise((resolve) => {
+  const video = document.querySelector('video')
+  let frames = 0
+  const next = () => video.requestVideoFrameCallback(() => {
+    frames += 1
+    if (frames >= ${PREVIEW_SETTLE_FRAMES}) resolve(${previewSharpness})
+    else next()
+  })
+  setTimeout(() => resolve(null), ${PREVIEW_FRAME_CAP_MS})
+  next()
+})`
+
 const previewCameraLabel = `(() => {
   const video = document.querySelector('video')
   const track = video && video.srcObject && video.srcObject.getVideoTracks()[0]
@@ -314,11 +342,33 @@ async function checkBackgroundBlur(failures, dir, base) {
 
     const before = await evalJs(browser, previewSharpness)
     const cameraLabel = await evalJs(browser, previewCameraLabel)
-    check(failures, 'blur', await clickButtonByTitle(browser, 'Blur background'), 'no blur button on the prejoin')
+    if (!(await clickButtonByTitle(browser, BLUR_LABELS.off))) {
+      check(failures, 'blur', false, 'no blur button on the prejoin')
+      return
+    }
 
-    const blurred = await waitFor(browser, previewSharpness, (value) => value > 0 && value < before / 2, 20000)
-    console.log(`blur: preview sharpness ${before.toFixed(2)} before, ${blurred.value.toFixed(2)} after`)
-    check(failures, 'blur', blurred.ok, `the camera did not blur (sharpness ${blurred.value.toFixed(2)} against ${before.toFixed(2)})`)
+    const started = await waitFor(browser, previewBlurState, ({ state }) => state === 'starting' || state === 'on', BLUR_CLICK_CAP_MS)
+    if (!started.ok) {
+      check(failures, 'blur', false, `the blur button did not turn blur on: ${JSON.stringify(started.value)}`)
+      return
+    }
+    const startedAt = performance.now()
+    const settled = await waitFor(browser, previewBlurState, ({ state }) => state !== 'starting', BLUR_START_CAP_MS)
+    const startMs = Math.round(performance.now() - startedAt)
+    console.log(`blur: the pipeline settled ${settled.value.state} ${startMs} ms after the click registered`)
+    if (settled.value.state !== 'on') {
+      const outcome = settled.ok ? `turned itself off (the pipeline reported an error: ${settled.value.toasts.join(' | ') || 'no message'})` : `was still starting after ${BLUR_START_CAP_MS} ms`
+      check(failures, 'blur', false, `the blur ${outcome}`)
+      return
+    }
+
+    const after = await evalJs(browser, settledPreviewSharpness)
+    if (after === null) {
+      check(failures, 'blur', false, `the preview presented fewer than ${PREVIEW_SETTLE_FRAMES} frames in ${PREVIEW_FRAME_CAP_MS} ms after the blur started`)
+      return
+    }
+    console.log(`blur: preview sharpness ${before.toFixed(2)} before, ${after.toFixed(2)} after`)
+    check(failures, 'blur', after > 0 && after < before / 2, `the blur is running but did not blur the camera (sharpness ${after.toFixed(2)} against ${before.toFixed(2)})`)
 
     const composited = await evalJs(browser, previewCameraLabel)
     check(failures, 'blur', composited !== cameraLabel, `the preview still carries the raw camera (${composited})`)
@@ -342,13 +392,13 @@ async function checkBackgroundBlur(failures, dir, base) {
     await browser.cdp.send('Page.reload', {}, session)
     const remembered = await waitFor(
       browser,
-      `Boolean(document.querySelector('button[aria-label="Turn off background blur"]'))`,
+      `Boolean(document.querySelector('button[aria-label=${JSON.stringify(BLUR_LABELS.blurring)}]'))`,
       Boolean,
       20000,
     )
     check(failures, 'blur', remembered.ok, 'blur did not survive a reload')
 
-    check(failures, 'blur', await clickButtonByTitle(browser, 'Turn off background blur'), 'no blur-off button after the reload')
+    check(failures, 'blur', await clickButtonByTitle(browser, BLUR_LABELS.blurring), 'no blur-off button after the reload')
     const cleared = await waitFor(browser, previewCameraLabel, (label) => label === cameraLabel, 20000)
     check(failures, 'blur', cleared.ok, `turning blur off did not restore the camera (${cleared.value})`)
   } finally {

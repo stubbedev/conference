@@ -11,6 +11,7 @@ const SEGMENT_SMOOTHING = 0.3
 
 export interface BlurOptions {
   onUnavailable?: (err: unknown) => void
+  onBlurring?: (blurring: boolean) => void
 }
 
 export interface BlurPipeline {
@@ -21,7 +22,7 @@ export interface BlurPipeline {
 
 interface Output {
   readonly track: MediaStreamTrack
-  emit(canvas: BlurCanvas, timestamp: number): void
+  emit(canvas: BlurCanvas, timestamp: number): boolean
   stop(): void
 }
 
@@ -32,7 +33,7 @@ function generatorOutput(apis: FrameApis): Output {
   return {
     track: generator,
     emit(canvas, timestamp) {
-      if (writing) return
+      if (writing) return false
       const frame = new VideoFrame(canvas, { timestamp })
       writing = true
       writer
@@ -44,6 +45,7 @@ function generatorOutput(apis: FrameApis): Output {
         .finally(() => {
           writing = false
         })
+      return true
     },
     stop() {
       endGenerator(generator, writer)
@@ -57,7 +59,7 @@ function captureOutput(canvas: HTMLCanvasElement): Output {
   if (!track) throw new Error('this browser cannot publish a composited camera')
   return {
     track,
-    emit() {},
+    emit: () => true,
     stop() {
       for (const each of stream.getTracks()) each.stop()
     },
@@ -84,6 +86,7 @@ class GlBlur implements BlurPipeline {
   private maskBuffer = 0
   private stopped = false
   private failed = false
+  private blurring = false
 
   constructor(source: MediaStreamTrack, options: BlurOptions) {
     this.options = options
@@ -125,6 +128,13 @@ class GlBlur implements BlurPipeline {
   private forgetMask(): void {
     this.maskBuffers = null
     this.compositor.clearMask()
+    this.report(false)
+  }
+
+  private report(blurring: boolean): void {
+    if (this.blurring === blurring) return
+    this.blurring = blurring
+    this.options.onBlurring?.(blurring)
   }
 
   private readonly paint = (): void => {
@@ -151,7 +161,7 @@ class GlBlur implements BlurPipeline {
 
     this.compositor.render(image, width, height)
     const timestamp = image instanceof VideoFrame ? image.timestamp : Math.round(performance.now() * 1000)
-    this.output.emit(this.canvas, timestamp)
+    if (this.output.emit(this.canvas, timestamp)) this.report(this.maskBuffers !== null)
   }
 
   private fail(err: unknown): void {
