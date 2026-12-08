@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 import { STILL_SCREEN } from './browser.mjs'
-import { fakeDisplay, shareMode, STILL_REFRESH_MS } from './share.mjs'
+import { fakeDisplay, shareMode, STILL_REFRESH_MS, stillStallMs } from './share.mjs'
 
 async function standIn(stillScreen) {
   const page = { now: 0, drawn: [], tick: null }
@@ -75,4 +75,32 @@ test("a still stand-in screen is delivered at every tick where Firefox's capture
   screen.show('still')
 
   assert.equal(screen.run(1000).length, ticksIn(screen, 1000))
+})
+
+const shownEvery = (ms, from, to) => Array.from({ length: Math.floor((to - from) / ms) }, (_, index) => from + (index + 1) * ms)
+
+test("a still share shown at Chrome's refresh is not stalled", () => {
+  const refreshMs = STILL_REFRESH_MS[STILL_SCREEN.refreshes]
+  assert.equal(stillStallMs(STILL_SCREEN.refreshes, shownEvery(refreshMs + 100, 0, 10_000), 0, 10_000), 0)
+})
+
+test('a still share whose frames stop is stalled for the rest of the window', () => {
+  const stalled = stillStallMs(STILL_SCREEN.refreshes, [500, 1000], 0, 10_000)
+  assert.ok(stalled > 7000, `stalled ${stalled} ms`)
+})
+
+test('a still share that misses one refresh is stalled for less than one', () => {
+  const refreshMs = STILL_REFRESH_MS[STILL_SCREEN.refreshes]
+  const frames = shownEvery(refreshMs, 0, 10_000).filter((at) => at !== 5000)
+  const stalled = stillStallMs(STILL_SCREEN.refreshes, frames, 0, 10_000)
+  assert.ok(stalled > 0 && stalled < refreshMs, `stalled ${stalled} ms`)
+})
+
+test("a still share is stalled by a gap Firefox's repeating capturer never leaves", () => {
+  assert.equal(stillStallMs(STILL_SCREEN.repeats, shownEvery(16, 0, 10_000), 0, 10_000), 0)
+  assert.ok(stillStallMs(STILL_SCREEN.repeats, shownEvery(1000, 0, 10_000), 0, 10_000) > 0)
+})
+
+test('frames outside the window do not count against a still share', () => {
+  assert.equal(stillStallMs(STILL_SCREEN.refreshes, [-5000, 900, 1800, 2700, 3000, 20_000], 0, 3000), 0)
 })

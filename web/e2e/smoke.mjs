@@ -49,9 +49,12 @@ import {
   shareMode,
   shareReceiveCounters,
   shareSendCounters,
+  shareFramesShown,
   shareState,
+  stillStallMs,
   tileByLabel,
   uploads,
+  watchShareFrames,
 } from './share.mjs'
 
 const args = parseArgs(process.argv.slice(2))
@@ -610,7 +613,7 @@ const FLUID_SHARE_MIN_FPS = 15
 const STILL_SETTLE_MS = 4000
 const STILL_WINDOW_MS = 10_000
 const STILL_MAX_KEYFRAMES = 1
-const STILL_MAX_FREEZES = 1
+const STILL_MAX_STALL_MS = 1000
 
 // A share goes out as a fluid and a slow encoding, both at full size: a
 // pinned share plays the fluid one, a share shrunk into the strip under a
@@ -659,13 +662,19 @@ async function checkScreenShare(failures, publisher, viewer) {
   await evalJs(publisher, shareMode('still'))
   await sleep(STILL_SETTLE_MS)
   const stillFrom = await evalJs(viewer, shareReceiveCounters)
+  const watchedFrom = await evalJs(viewer, watchShareFrames)
   await sleep(STILL_WINDOW_MS)
   const stillTo = await evalJs(viewer, shareReceiveCounters)
+  const shown = await evalJs(viewer, shareFramesShown)
   const stillKeyframes = (stillTo?.keyframes ?? 0) - (stillFrom?.keyframes ?? 0)
-  const stillFreezes = (stillTo?.freezes ?? 0) - (stillFrom?.freezes ?? 0)
-  console.log(`screen share held still for ${STILL_WINDOW_MS / 1000} s: +${stillKeyframes} keyframes, +${stillFreezes} freezes`)
   check(failures, 'screen share', stillKeyframes <= STILL_MAX_KEYFRAMES, `a still share brought ${stillKeyframes} keyframes in ${STILL_WINDOW_MS / 1000} s: its viewers are switching layers`)
-  check(failures, 'screen share', stillFreezes <= STILL_MAX_FREEZES, `a still share froze ${stillFreezes} times in ${STILL_WINDOW_MS / 1000} s`)
+  if (watchedFrom === null) {
+    check(failures, 'screen share', false, 'the viewer showed no share to watch while it was held still')
+  } else {
+    const stalledMs = Math.round(stillStallMs(publisher.stillScreen, shown.frames, watchedFrom, shown.at))
+    console.log(`screen share held still for ${STILL_WINDOW_MS / 1000} s: +${stillKeyframes} keyframes, ${shown.frames.length} frames shown, stalled ${stalledMs} ms beyond its refresh`)
+    check(failures, 'screen share', stalledMs <= STILL_MAX_STALL_MS, `a still share stalled ${stalledMs} ms beyond its refresh in ${STILL_WINDOW_MS / 1000} s, showing ${shown.frames.length} frames`)
+  }
 
   check(failures, 'screen share', await clickButtonByTitle(publisher, 'Stop sharing'), 'no "Stop sharing" button')
   const gone = await waitFor(viewer, remoteScreen, (v) => v === null, 20000)
