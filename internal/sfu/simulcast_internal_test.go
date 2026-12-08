@@ -503,7 +503,8 @@ func TestAStillScreenKeepsItsLayersWhileACameraLosesThem(t *testing.T) {
 		{kind: KindScreen, active: true},
 		{kind: KindCamera, active: false},
 	} {
-		layer := newUpLayer(nil, sparse)
+		layer := newUpLayer(nil)
+		layer.carried(sparse)
 
 		track := simulcastTrack(trackKey{up: UpstreamMedia, mid: "1"}, tc.kind)
 		track.layers[layerLow] = layer
@@ -514,15 +515,28 @@ func TestAStillScreenKeepsItsLayersWhileACameraLosesThem(t *testing.T) {
 	}
 }
 
-func TestAViewerIsAimedAtANewLayerBeforeItsFirstPacket(t *testing.T) {
+func scriptedPacket(seq uint16, payload []byte) *rtp.Packet {
+	return &rtp.Packet{
+		Header:  rtp.Header{Version: 2, Padding: len(payload) == 0, PaddingSize: 0, SequenceNumber: seq, Timestamp: uint32(seq) * 3000},
+		Payload: payload,
+	}
+}
+
+func paddingPacket(seq uint16) *rtp.Packet {
+	return scriptedPacket(seq, nil)
+}
+
+func TestAViewerIsAimedAtANewLayerBeforeItsFirstMediaPacket(t *testing.T) {
 	t.Parallel()
 
 	start := time.Unix(1000, 0)
 
 	track := simulcastTrack(trackKey{up: UpstreamScreen, mid: "0"}, KindScreen)
-	track.layers[layerLow] = newUpLayer(nil, start)
+	low := newUpLayer(nil)
+	track.layers[layerLow] = low
+	track.relay(layerLow, low, scriptedPacket(1, vp8Payload(true, 1, 1, frameTag)), false, start)
 
-	viewer := newUpViewer(nil, layerLow, layerHigh)
+	viewer := newUpViewer(newForwardTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "screen", "alice"), layerLow, layerHigh)
 	track.viewers["bob"] = viewer
 	track.retarget(start, false)
 
@@ -530,17 +544,73 @@ func TestAViewerIsAimedAtANewLayerBeforeItsFirstPacket(t *testing.T) {
 		t.Fatalf("with only the slow layer, the viewer is aimed at %d, want %d", viewer.target, layerLow)
 	}
 
-	// The fluid layer arrives a second later; its first packet is its
-	// opening keyframe, so the viewer must want it before that is forwarded.
-	if !track.installLayer(layerHigh, newUpLayer(nil, start.Add(time.Second)), start.Add(time.Second)) {
+	high := newUpLayer(nil)
+	if !track.installLayer(layerHigh, high) {
 		t.Fatal("the fluid layer was not installed")
 	}
 
-	if viewer.target != layerHigh {
-		t.Errorf("once the fluid layer arrived, the viewer is aimed at %d, want %d", viewer.target, layerHigh)
+	if track.installLayer(layerHigh, newUpLayer(nil)) {
+		t.Error("a layer was installed twice")
 	}
 
-	if track.installLayer(layerHigh, newUpLayer(nil, start.Add(time.Second)), start.Add(time.Second)) {
-		t.Error("a layer was installed twice")
+	track.relay(layerHigh, high, scriptedPacket(1, vp8Payload(true, 1, 1, frameTag)), false, start.Add(time.Second))
+
+	if viewer.current != layerHigh {
+		t.Errorf("the fluid layer's opening keyframe left the viewer on %d, want %d", viewer.current, layerHigh)
+	}
+}
+
+func TestAViewerFallsBackFromALayerThatNeverStarted(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(1000, 0)
+	frame := 100 * time.Millisecond
+
+	track := simulcastTrack(trackKey{up: UpstreamScreen, mid: "0"}, KindScreen)
+	viewer := newUpViewer(newForwardTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "screen", "alice"), -1, layerHigh)
+	track.viewers["bob"] = viewer
+
+	low, high := newUpLayer(nil), newUpLayer(nil)
+	track.installLayer(layerHigh, high)
+	track.installLayer(layerLow, low)
+
+	now := start
+
+	for seq := range uint16(3 * screenLayerIdleAfter / frame) {
+		now = start.Add(time.Duration(seq) * frame)
+		track.relay(layerHigh, high, paddingPacket(seq), false, now)
+
+		tag := byte(deltaTag)
+		if seq == 0 {
+			tag = frameTag
+		}
+
+		track.relay(layerLow, low, scriptedPacket(seq, vp8Payload(true, seq, uint8(seq), tag)), false, now)
+		track.relay(layerHigh, high, scriptedPacket(seq, vp8Payload(true, seq, uint8(seq), frameTag)), true, now)
+
+		if waiting := track.retarget(now, true); len(waiting) != 0 {
+			t.Fatalf("at %s the viewer waits for a keyframe of %v while it is forwarded the slow layer", now.Sub(start), waiting)
+		}
+	}
+
+	if viewer.current != layerLow || !viewer.mung.started {
+		t.Fatalf("with the fluid layer silent, the viewer is forwarded %d (started %v), want %d", viewer.current, viewer.mung.started, layerLow)
+	}
+
+	if layer, idle := track.keyframeLayer("bob", now); layer != layerLow || idle {
+		t.Errorf("the viewer's keyframe request is for %d (idle %v), want %d", layer, idle, layerLow)
+	}
+
+	now = now.Add(frame)
+	seq := uint16(1000)
+
+	track.relay(layerHigh, high, scriptedPacket(seq, vp8Payload(true, seq, 1, frameTag)), false, now)
+
+	if viewer.current != layerHigh {
+		t.Errorf("the fluid layer's first keyframe left the viewer on %d, want %d", viewer.current, layerHigh)
+	}
+
+	if layer, _ := track.keyframeLayer("bob", now); layer != layerHigh {
+		t.Errorf("once the fluid layer flows, the viewer's keyframe request is for %d, want %d", layer, layerHigh)
 	}
 }

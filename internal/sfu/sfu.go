@@ -762,15 +762,15 @@ func (r *Room) requestLayerKeyframes(source *Member, track *UpTrack, layers []in
 	source.requestPLI(track.key.up, track.layerSSRCs(layers))
 }
 
-// requestTrackKeyframe asks a publisher for a keyframe on every layer of
-// one track, the one a viewer lost packets of.
-func (r *Room) requestTrackKeyframe(sourceID string, track *UpTrack) {
+// requestViewerKeyframe asks a publisher for a keyframe on the layer of
+// one track a viewer lost packets of.
+func (r *Room) requestViewerKeyframe(sourceID string, track *UpTrack, layer int) {
 	source := r.member(sourceID)
 	if source == nil {
 		return
 	}
 
-	source.requestPLI(track.key.up, track.layerSSRCs(nil))
+	r.requestLayerKeyframes(source, track, []int{layer})
 }
 
 // notifyTracksAdded tells every other member to subscribe to any new
@@ -1613,25 +1613,36 @@ type UpTrack struct {
 
 // upLayer is one encoding of an upstream track.
 type upLayer struct {
-	remote     *webrtc.TrackRemote
-	lastPacket atomic.Int64 // unix nanoseconds
-	arrived    arrivals
+	remote    *webrtc.TrackRemote
+	lastMedia atomic.Int64 // unix nanoseconds, 0 before the first media packet
+	arrived   arrivals
 
 	// sampled is arrived as the REMB ticker last read it.
 	sampled receiveTotals
 }
 
-// newUpLayer starts an encoding whose last packet arrived at lastPacket.
-func newUpLayer(remote *webrtc.TrackRemote, lastPacket time.Time) *upLayer {
-	layer := &upLayer{
-		remote:     remote,
-		lastPacket: atomic.Int64{},
-		arrived:    arrivals{bytes: atomic.Uint64{}, expected: atomic.Uint64{}, received: atomic.Uint64{}},
-		sampled:    receiveTotals{bytes: 0, expected: 0, received: 0},
+// newUpLayer starts an encoding that has carried no media yet.
+func newUpLayer(remote *webrtc.TrackRemote) *upLayer {
+	return &upLayer{
+		remote:    remote,
+		lastMedia: atomic.Int64{},
+		arrived:   arrivals{bytes: atomic.Uint64{}, expected: atomic.Uint64{}, received: atomic.Uint64{}},
+		sampled:   receiveTotals{bytes: 0, expected: 0, received: 0},
 	}
-	layer.lastPacket.Store(lastPacket.UnixNano())
+}
 
-	return layer
+func (l *upLayer) carried(now time.Time) bool {
+	return l.lastMedia.Swap(now.UnixNano()) == 0
+}
+
+func (l *upLayer) flowing(now time.Time, idleAfter time.Duration) bool {
+	last := l.lastMedia.Load()
+
+	return last != 0 && now.UnixNano()-last < int64(idleAfter)
+}
+
+func carriesMedia(packet *rtp.Packet, rtx bool) bool {
+	return !rtx && len(packet.Payload) > 0
 }
 
 // upViewer is one viewer of one forwarded track: the downlink rate
@@ -1717,8 +1728,8 @@ func (ut *UpTrack) isVideo() bool {
 // addLayer stores a newly arrived encoding and starts forwarding it;
 // it reports false when the layer is already known.
 func (ut *UpTrack) addLayer(index int, remote *webrtc.TrackRemote) bool {
-	layer := newUpLayer(remote, time.Now())
-	if !ut.installLayer(index, layer, time.Now()) {
+	layer := newUpLayer(remote)
+	if !ut.installLayer(index, layer) {
 		return false
 	}
 
@@ -1727,27 +1738,16 @@ func (ut *UpTrack) addLayer(index int, remote *webrtc.TrackRemote) bool {
 	return true
 }
 
-// installLayer adds a layer that has just arrived and moves the viewers
-// that want it onto it before its first packet is forwarded: that packet
-// opens the layer with a keyframe, which a viewer only aimed at the layer
-// at the next adaptation tick would miss, and a share that then sits still
-// sends no other until the screen moves.
-func (ut *UpTrack) installLayer(index int, layer *upLayer, now time.Time) bool {
+// installLayer adds a layer that has just arrived.
+func (ut *UpTrack) installLayer(index int, layer *upLayer) bool {
 	ut.mu.Lock()
+	defer ut.mu.Unlock()
 
 	if ut.layers[index] != nil {
-		ut.mu.Unlock()
-
 		return false
 	}
 
 	ut.layers[index] = layer
-
-	ut.mu.Unlock()
-
-	if ut.simulcast {
-		ut.retarget(now, false)
-	}
 
 	return true
 }
@@ -1772,9 +1772,9 @@ func (ut *UpTrack) forwardLayer(index int, layer *upLayer) {
 		}
 
 		now := time.Now()
-		layer.lastPacket.Store(now.UnixNano())
+		rtx := attributes.Get(webrtc.AttributeRtxPayloadType) != nil
 
-		if attributes.Get(webrtc.AttributeRtxPayloadType) == nil {
+		if !rtx {
 			count = count.observe(packet.SequenceNumber)
 		}
 
@@ -1787,22 +1787,35 @@ func (ut *UpTrack) forwardLayer(index int, layer *upLayer) {
 				ut.key, layer.remote.RID(), ut.kind, packet.SSRC, packet.PayloadType)
 		}
 
-		desc := emptyDescriptor()
-		if ut.parse != nil {
-			desc, _ = ut.parse(packet.Payload)
-		}
+		ut.relay(index, layer, packet, rtx, now)
+	}
+}
 
-		ut.mu.RLock()
+// relay forwards one packet of a layer to the viewers. The layer's first
+// media packet moves the viewers that want the layer onto it before it is
+// forwarded: that packet opens the layer with a keyframe, which a viewer
+// only aimed at the layer at the next adaptation tick would miss, and a
+// share that then sits still sends no other until the screen moves.
+func (ut *UpTrack) relay(index int, layer *upLayer, packet *rtp.Packet, rtx bool, now time.Time) {
+	if carriesMedia(packet, rtx) && layer.carried(now) && ut.simulcast {
+		ut.retarget(now, false)
+	}
 
-		viewers := slices.Collect(maps.Values(ut.viewers))
+	desc := emptyDescriptor()
+	if ut.parse != nil {
+		desc, _ = ut.parse(packet.Payload)
+	}
 
-		ut.mu.RUnlock()
+	ut.mu.RLock()
 
-		for _, viewer := range viewers {
-			writeErr := viewer.forward(index, packet, desc, ut.extURIs, now)
-			if writeErr != nil {
-				log.Printf("forward: %v", writeErr)
-			}
+	viewers := slices.Collect(maps.Values(ut.viewers))
+
+	ut.mu.RUnlock()
+
+	for _, viewer := range viewers {
+		err := viewer.forward(index, packet, desc, ut.extURIs, now)
+		if err != nil {
+			log.Printf("forward: %v", err)
 		}
 	}
 }
@@ -1847,7 +1860,7 @@ func (ut *UpTrack) activeLayers(now time.Time) [layerCount]bool {
 	var active [layerCount]bool
 
 	for index, layer := range ut.layers {
-		active[index] = layer != nil && now.UnixNano()-layer.lastPacket.Load() < int64(ut.layerIdleAfter())
+		active[index] = layer != nil && layer.flowing(now, ut.layerIdleAfter())
 	}
 
 	return active
@@ -2035,20 +2048,26 @@ func (ut *UpTrack) updateViewerReport(viewerID string, report rtcp.ReceptionRepo
 	viewer.mu.Unlock()
 }
 
-// needsKeyframe reports whether a viewer's keyframe request is one the
-// publisher must answer, rather than its decoder timing out on a still
-// stream.
-func (ut *UpTrack) needsKeyframe(viewerID string, now time.Time) bool {
+// keyframeLayer is the layer a viewer's keyframe request is for: the one
+// it is switching to or else the one it is forwarded, -1 when it has
+// none. idle reports that the request is its decoder timing out on a
+// still stream rather than one the publisher must answer.
+func (ut *UpTrack) keyframeLayer(viewerID string, now time.Time) (int, bool) {
 	viewer := ut.viewer(viewerID)
 
 	if viewer == nil {
-		return false
+		return -1, false
 	}
 
 	viewer.mu.Lock()
 	defer viewer.mu.Unlock()
 
-	return !idleKeyframeRequest(viewer.mung, viewer.received, now)
+	layer := viewer.target
+	if layer < 0 {
+		layer = viewer.current
+	}
+
+	return layer, idleKeyframeRequest(viewer.mung, viewer.received, now)
 }
 
 func (ut *UpTrack) dropViewer(viewerID string) {
@@ -2510,15 +2529,20 @@ func (dp *DownPeer) relayFeedback(relay *feedbackRelay, packet rtcp.Packet, view
 			return
 		}
 
-		if !track.needsKeyframe(viewer.ID, now) {
+		layer, idle := track.keyframeLayer(viewer.ID, now)
+		if idle {
 			log.Printf("sfu: viewer %.6s timed out on still track=%s, keyframe request not relayed", viewer.ID, track.key)
 
 			return
 		}
 
+		if layer < 0 {
+			return
+		}
+
 		relay.keyframe = now
 
-		viewer.room.requestTrackKeyframe(dp.sourceID, track)
+		viewer.room.requestViewerKeyframe(dp.sourceID, track, layer)
 	case *rtcp.ReceiverEstimatedMaximumBitrate:
 		track.setViewerREMB(viewer.ID, float64(feedback.Bitrate))
 	case *rtcp.ReceiverReport:
