@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/ice/v4"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -1524,9 +1525,13 @@ func newICEStash() iceStash {
 }
 
 // add applies the candidate right away, or stages it for flush.
-func (s *iceStash) add(pc *webrtc.PeerConnection, candidate webrtc.ICECandidateInit) error {
-	if pc.RemoteDescription() != nil {
-		err := pc.AddICECandidate(candidate)
+func (s *iceStash) add(peer *webrtc.PeerConnection, candidate webrtc.ICECandidateInit) error {
+	if outsideRTPComponent(candidate) {
+		return nil
+	}
+
+	if peer.RemoteDescription() != nil {
+		err := peer.AddICECandidate(candidate)
 		if err != nil {
 			return fmt.Errorf("sfu: apply ice candidate: %w", err)
 		}
@@ -1539,12 +1544,18 @@ func (s *iceStash) add(pc *webrtc.PeerConnection, candidate webrtc.ICECandidateI
 	return nil
 }
 
+func outsideRTPComponent(candidate webrtc.ICECandidateInit) bool {
+	parsed, err := ice.UnmarshalCandidate(strings.TrimPrefix(candidate.Candidate, "candidate:"))
+
+	return err == nil && parsed.Component() != ice.ComponentRTP
+}
+
 // flush applies everything staged so far and empties the stash.
-func (s *iceStash) flush(pc *webrtc.PeerConnection) error {
+func (s *iceStash) flush(peer *webrtc.PeerConnection) error {
 	var err error
 
 	for _, candidate := range s.pending {
-		err = errors.Join(err, pc.AddICECandidate(candidate))
+		err = errors.Join(err, peer.AddICECandidate(candidate))
 	}
 
 	s.pending = map[string]webrtc.ICECandidateInit{}
