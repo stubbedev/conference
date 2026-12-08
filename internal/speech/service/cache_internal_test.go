@@ -75,7 +75,9 @@ type testCache struct {
 	requests *atomic.Int64
 }
 
-func newTestCache(t *testing.T, dir string, entries map[string]manifestEntry, limit int64, upstream http.HandlerFunc) (testCache, error) {
+func newTestCache(
+	t *testing.T, dir string, entries map[string]manifestEntry, limit int64, stall time.Duration, upstream http.HandlerFunc,
+) (testCache, error) {
 	t.Helper()
 
 	requests := &atomic.Int64{}
@@ -91,7 +93,7 @@ func newTestCache(t *testing.T, dir string, entries map[string]manifestEntry, li
 	}
 
 	source := newHub(base)
-	source.stall = testStall
+	source.stall = stall
 
 	files, err := parseManifest(entries, dir, filepath.Join(t.TempDir(), "models.json"))
 	if err != nil {
@@ -109,10 +111,10 @@ func newTestCache(t *testing.T, dir string, entries map[string]manifestEntry, li
 	return testCache{cache: cache, server: server, dir: dir, requests: requests}, nil
 }
 
-func startTestCache(t *testing.T, entries map[string]manifestEntry, limit int64, upstream http.HandlerFunc) testCache {
+func startTestCache(t *testing.T, entries map[string]manifestEntry, limit int64, stall time.Duration, upstream http.HandlerFunc) testCache {
 	t.Helper()
 
-	started, err := newTestCache(t, t.TempDir(), entries, limit, upstream)
+	started, err := newTestCache(t, t.TempDir(), entries, limit, stall, upstream)
 	if err != nil {
 		t.Fatalf("cache: %v", err)
 	}
@@ -208,7 +210,7 @@ func TestModelCacheFetchesAMissOnceAndServesItFromDisk(t *testing.T) {
 	t.Parallel()
 
 	contents := map[string]string{modelConfig: `{"a":1}`, modelOnnx: "weights-weights"}
-	cache := startTestCache(t, hosted(contents), cacheRoom, serveContents(contents))
+	cache := startTestCache(t, hosted(contents), cacheRoom, hubStallTimeout, serveContents(contents))
 
 	head := cache.request(t, http.MethodHead, cacheRepo+"/"+modelConfig, nil)
 	if head.status != http.StatusOK || head.header.Get("Content-Length") != "7" || head.header.Get("Content-Type") != "application/json" {
@@ -242,16 +244,7 @@ func TestModelCacheSharesOneDownloadBetweenBrowsers(t *testing.T) {
 	)
 
 	content := strings.Repeat("a", half) + strings.Repeat("b", half)
-	release := make(chan struct{})
-
-	cache := startTestCache(t, hosted(map[string]string{modelOnnx: content}), cacheRoom, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-		_, _ = io.WriteString(w, content[:half])
-		flush(w)
-		<-release
-
-		_, _ = io.WriteString(w, content[half:])
-	})
+	cache, release := startHeldCache(t, content, half)
 
 	var halfway, done sync.WaitGroup
 
@@ -280,7 +273,7 @@ func TestModelCacheSharesOneDownloadBetweenBrowsers(t *testing.T) {
 		t.Fatal("the browsers did not all read the first half while the download was held")
 	}
 
-	close(release)
+	release()
 	done.Wait()
 	close(failures)
 
@@ -289,6 +282,63 @@ func TestModelCacheSharesOneDownloadBetweenBrowsers(t *testing.T) {
 	}
 
 	cache.expectFetches(t, strconv.Itoa(browsers)+" browsers at once", 1)
+}
+
+func startHeldCache(t *testing.T, content string, half int) (testCache, func()) {
+	t.Helper()
+
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+
+	upstream := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		_, _ = io.WriteString(w, content[:half])
+		flush(w)
+		<-held
+
+		_, _ = io.WriteString(w, content[half:])
+	}
+
+	cache := startTestCache(t, hosted(map[string]string{modelOnnx: content}), cacheRoom, hubStallTimeout, upstream)
+	t.Cleanup(release)
+
+	return cache, release
+}
+
+func TestModelCacheSendsABrowserEveryByteThatHasArrived(t *testing.T) {
+	t.Parallel()
+
+	const half = 1000
+
+	content := strings.Repeat("a", half) + strings.Repeat("b", half)
+	cache, release := startHeldCache(t, content, half)
+
+	var halfway sync.WaitGroup
+
+	halfway.Add(1)
+
+	read := make(chan string, 1)
+
+	go func() { read <- streamHalves(cache, half, &halfway) }()
+
+	waited := make(chan struct{})
+
+	go func() {
+		halfway.Wait()
+		close(waited)
+	}()
+
+	select {
+	case <-waited:
+	case <-time.After(waitForTest):
+		t.Fatalf("a browser did not get the %d bytes the hub sent while the rest was held", half)
+	}
+
+	release()
+
+	if got := <-read; got != content {
+		t.Errorf("the browser read %d bytes, not the file", len(got))
+	}
 }
 
 // streamHalves reads the first half of the model, says so, and reads the
@@ -342,7 +392,8 @@ func TestModelCacheServesNothingOutsideTheManifest(t *testing.T) {
 	t.Parallel()
 
 	contents := map[string]string{modelConfig: "{}"}
-	cache := startTestCache(t, hosted(contents), cacheRoom, serveContents(map[string]string{modelConfig: "{}", "secret.json": "{}"}))
+	upstream := serveContents(map[string]string{modelConfig: "{}", "secret.json": "{}"})
+	cache := startTestCache(t, hosted(contents), cacheRoom, hubStallTimeout, upstream)
 	outside := []string{cacheRepo + "/secret.json", "", cacheRepo + "/", "other/model/" + modelConfig, cacheRepo + "/../model/" + modelConfig}
 
 	for _, name := range outside {
@@ -358,29 +409,39 @@ func TestModelCacheServesNothingOutsideTheManifest(t *testing.T) {
 	cache.expectFetches(t, "for paths outside the manifest", 0)
 }
 
-func brokenHubs(content string) map[string]http.HandlerFunc {
-	chunked := func(body string) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
+type brokenHub struct {
+	serve http.HandlerFunc
+	stall time.Duration
+}
+
+func brokenHubs(content string) map[string]brokenHub {
+	chunked := func(body string) brokenHub {
+		return brokenHub{serve: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, body)
 			flush(w)
-		}
+		}, stall: hubStallTimeout}
 	}
 
-	return map[string]http.HandlerFunc{
-		"short":   chunked(content[:len(content)-3]),
-		"long":    chunked(content + "more"),
-		"corrupt": chunked(strings.ToUpper(content[:1]) + content[1:]),
-		"failing": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusInternalServerError) },
-		"announced too long": func(w http.ResponseWriter, _ *http.Request) {
+	return map[string]brokenHub{
+		"short": chunked(content[:len(content)-3]),
+		"long":  chunked(content + "more"),
+		"corrupt": {serve: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			_, _ = io.WriteString(w, strings.ToUpper(content[:1])+content[1:])
+		}, stall: hubStallTimeout},
+		"failing": {serve: func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "down", http.StatusInternalServerError)
+		}, stall: hubStallTimeout},
+		"announced too long": {serve: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(content)+1))
 			_, _ = io.WriteString(w, content+"x")
-		},
-		"stalled": func(w http.ResponseWriter, r *http.Request) {
+		}, stall: hubStallTimeout},
+		"stalled": {serve: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 			_, _ = io.WriteString(w, content[:len(content)/2])
 			flush(w)
 			<-r.Context().Done()
-		},
+		}, stall: testStall},
 	}
 }
 
@@ -389,25 +450,31 @@ func TestModelCacheKeepsNoBrokenDownload(t *testing.T) {
 
 	content := strings.Repeat("weights", 10<<10)
 
-	for label, upstream := range brokenHubs(content) {
+	for label, broken := range brokenHubs(content) {
 		t.Run(label, func(t *testing.T) {
 			t.Parallel()
 
 			var healthy atomic.Bool
 
-			cache := startTestCache(t, hosted(map[string]string{modelOnnx: content}), cacheRoom, func(w http.ResponseWriter, r *http.Request) {
+			upstream := func(w http.ResponseWriter, r *http.Request) {
 				if healthy.Load() {
 					serveContents(map[string]string{modelOnnx: content})(w, r)
 
 					return
 				}
 
-				upstream(w, r)
-			})
+				broken.serve(w, r)
+			}
+
+			cache := startTestCache(t, hosted(map[string]string{modelOnnx: content}), cacheRoom, broken.stall, upstream)
 
 			got := cache.request(t, http.MethodGet, cacheRepo+"/"+modelOnnx, nil)
 			if got.err == nil && got.status == http.StatusOK && got.body == content {
 				t.Fatal("a browser got the whole file from a broken download")
+			}
+
+			if errors.Is(got.err, context.DeadlineExceeded) {
+				t.Fatalf("the cache kept a browser waiting on a broken download until it gave up, after %d bytes", len(got.body))
 			}
 
 			partial, err := os.ReadDir(filepath.Join(cache.dir, partialDir))
@@ -428,7 +495,7 @@ func TestModelCacheEvictsTheLeastRecentlyUsed(t *testing.T) {
 	t.Parallel()
 
 	contents := map[string]string{aOnnx: "aaaaaaaaaa", bOnnx: "bbbbbbbbbb", cOnnx: "cccccccccc"}
-	cache := startTestCache(t, hosted(contents), 20, serveContents(contents))
+	cache := startTestCache(t, hosted(contents), 20, hubStallTimeout, serveContents(contents))
 
 	for _, name := range []string{aOnnx, bOnnx, aOnnx, cOnnx} {
 		cache.get(t, name, contents[name])
@@ -482,7 +549,7 @@ func TestModelCacheAdoptsTheFilesAlreadyOnDisk(t *testing.T) {
 
 	limit := int64(len(contents[modelConfig]) + len(contents[tokenizer]) - 1)
 
-	cache, err := newTestCache(t, dir, hosted(contents), limit, serveContents(contents))
+	cache, err := newTestCache(t, dir, hosted(contents), limit, hubStallTimeout, serveContents(contents))
 	if err != nil {
 		t.Fatalf("cache: %v", err)
 	}
@@ -519,7 +586,7 @@ func TestModelCacheStaysInsideTheModelDirectory(t *testing.T) {
 		t.Fatalf("link the repository out of the model directory: %v", err)
 	}
 
-	_, err = newTestCache(t, dir, hosted(contents), cacheRoom, serveContents(contents))
+	_, err = newTestCache(t, dir, hosted(contents), cacheRoom, hubStallTimeout, serveContents(contents))
 	if err == nil {
 		t.Fatal("the cache took a model directory whose files lie outside it")
 	}
@@ -535,7 +602,7 @@ func TestModelCacheRefusesALimitBelowTheLargestFile(t *testing.T) {
 
 	contents := map[string]string{modelConfig: "{}", modelOnnx: "weights"}
 
-	_, err := newTestCache(t, t.TempDir(), hosted(contents), int64(len("weights")-1), serveContents(contents))
+	_, err := newTestCache(t, t.TempDir(), hosted(contents), int64(len("weights")-1), hubStallTimeout, serveContents(contents))
 	if !errors.Is(err, errCacheLimit) || !strings.Contains(err.Error(), modelOnnx) {
 		t.Fatalf("err %v, want a refusal naming the largest file", err)
 	}
