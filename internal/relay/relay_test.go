@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -93,6 +94,14 @@ func startRelayFor(t *testing.T, media []relay.MediaAddr, live func(id string) b
 func turnClient(t *testing.T, port int, username, password string) *turn.Client {
 	t.Helper()
 
+	return turnClientOn(t, listenUDP(t, "127.0.0.1:0"), port, username, password)
+}
+
+// turnClientOn is a TURN client of the relay on 127.0.0.1:port that
+// sends and listens on conn.
+func turnClientOn(t *testing.T, conn net.PacketConn, port int, username, password string) *turn.Client {
+	t.Helper()
+
 	server := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)).String() //nolint:gosec // a bound port.
 
 	client, err := turn.NewClient(&turn.ClientConfig{
@@ -100,7 +109,7 @@ func turnClient(t *testing.T, port int, username, password string) *turn.Client 
 		TURNServerAddr: server,
 		Username:       username,
 		Password:       password,
-		Conn:           listenUDP(t, "127.0.0.1:0"),
+		Conn:           conn,
 	})
 	if err != nil {
 		t.Fatalf("turn client: %v", err)
@@ -364,5 +373,83 @@ func TestPickedPortIsAdvertised(t *testing.T) {
 	_, err = allocate(t, port, member, listener.Credentials().ICEServers("127.0.0.1", member)[0].Credential)
 	if err != nil {
 		t.Fatalf("TURN over UDP on the advertised port: %v", err)
+	}
+}
+
+type sourceRecorder struct {
+	net.PacketConn
+
+	mu      sync.Mutex
+	sources []net.Addr
+}
+
+func (r *sourceRecorder) ReadFrom(payload []byte) (int, net.Addr, error) {
+	read, from, err := r.PacketConn.ReadFrom(payload)
+	if err == nil {
+		r.mu.Lock()
+		r.sources = append(r.sources, from)
+		r.mu.Unlock()
+	}
+
+	return read, from, err //nolint:wrapcheck // a pass-through, the error is the socket's own
+}
+
+func (r *sourceRecorder) recorded() []net.Addr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.sources)
+}
+
+func otherHostAddr(t *testing.T) netip.Addr {
+	t.Helper()
+
+	addrs, err := relay.HostAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, addr := range addrs {
+		if addr.Is4() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() {
+			return addr
+		}
+	}
+
+	t.Skip("the host has no IPv4 address besides loopback to ask the relay from")
+
+	return netip.Addr{}
+}
+
+// TestRelayAnswersFromTheAddressItWasAsked allocates on 127.0.0.1 from
+// another of the host's addresses, which the kernel would pick as the
+// source of an answer from a wildcard socket, and checks that every
+// answer comes from 127.0.0.1: a browser drops any other.
+func TestRelayAnswersFromTheAddressItWasAsked(t *testing.T) {
+	t.Parallel()
+
+	from := otherHostAddr(t)
+	sfu := listenUDP(t, "127.0.0.1:0")
+	local := addrPort(t, sfu.LocalAddr())
+	port, server := startRelay(t, []relay.MediaAddr{{Announced: local, Local: local}})
+	client := &sourceRecorder{PacketConn: listenUDP(t, netip.AddrPortFrom(from, 0).String()), mu: sync.Mutex{}, sources: nil}
+
+	conn, err := turnClientOn(t, client, port, server.Username, server.Credential).Allocate()
+	if err != nil {
+		t.Fatalf("allocate on 127.0.0.1:%d from %s: %v", port, from, err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	asked := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)) //nolint:gosec // a bound port.
+
+	sources := client.recorded()
+	if len(sources) == 0 {
+		t.Fatal("the allocation succeeded without an answer read")
+	}
+
+	for _, source := range sources {
+		if got := addrPort(t, source); netip.AddrPortFrom(got.Addr().Unmap(), got.Port()) != asked {
+			t.Fatalf("the relay answered a request to %s from %s", asked, got)
+		}
 	}
 }
