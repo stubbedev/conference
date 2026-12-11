@@ -2,6 +2,8 @@ package sfu
 
 import (
 	"net"
+	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -53,5 +55,47 @@ func TestMuxSocketsAreMediaSockets(t *testing.T) {
 
 	if sockets.opened.Load() == 0 {
 		t.Fatal("the mux opened its sockets beside the media net, so they keep the kernel's default receive buffer")
+	}
+}
+
+type vanishedNet struct {
+	transport.Net
+
+	gone *transport.Interface
+}
+
+func (n vanishedNet) Interfaces() ([]*transport.Interface, error) {
+	present, err := n.Net.Interfaces()
+
+	return append(slices.Clone(present), n.gone), err
+}
+
+func TestMuxSkipsAnAddressThatLeftTheHost(t *testing.T) {
+	t.Parallel()
+
+	sockets, err := newMediaNet(recvbuf.NewSizer())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	goneAddr := netip.MustParseAddr("203.0.113.77")
+	gone := transport.NewInterface(net.Interface{Index: 1 << 20, MTU: 1500, Name: "veth-gone", HardwareAddr: nil, Flags: net.FlagUp})
+	gone.AddAddress(&net.IPNet{IP: goneAddr.AsSlice(), Mask: net.CIDRMask(24, 32)})
+
+	_, addrs, closeMux, err := newSettingEngine(vanishedNet{Net: sockets, gone: gone}, 0, nil)
+	if err != nil {
+		t.Fatalf("an interface that left the host between listing and binding failed the mux: %v", err)
+	}
+
+	t.Cleanup(closeMux)
+
+	if len(addrs) == 0 {
+		t.Fatal("the mux listens on none of the host's addresses")
+	}
+
+	for _, addr := range addrs {
+		if addr.Local.Addr() == goneAddr {
+			t.Fatalf("the mux claims %s, which is not on the host", addr.Local)
+		}
 	}
 }

@@ -32,7 +32,7 @@ const (
 // errNoTestConn reports a description for a connection the test never opened.
 var errNoTestConn = errors.New("test peer: set remote description: no connection")
 
-func newTestHub(t *testing.T, engine *sfu.Engine) *sfu.Hub {
+func testHubConfig(t *testing.T, engine *sfu.Engine) sfu.HubConfig {
 	t.Helper()
 
 	creds, err := relay.NewCredentials(relay.Config{Port: testTURNPort, TLSHost: ""})
@@ -40,9 +40,13 @@ func newTestHub(t *testing.T, engine *sfu.Engine) *sfu.Hub {
 		t.Fatal(err)
 	}
 
-	return sfu.NewHub(sfu.HubConfig{
-		Engine: engine, Relay: creds, MaxMembers: 8, Speech: nil, Translate: false,
-	})
+	return sfu.HubConfig{Engine: engine, Relay: creds, MaxMembers: 8, Speech: nil, Translate: false}
+}
+
+func newTestHub(t *testing.T, engine *sfu.Engine) *sfu.Hub {
+	t.Helper()
+
+	return sfu.NewHub(testHubConfig(t, engine))
 }
 
 // testPeer wires the test-side peer connections of one hub member. The

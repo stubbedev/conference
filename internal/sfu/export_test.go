@@ -2,6 +2,7 @@ package sfu
 
 import (
 	"net"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 
@@ -35,6 +36,19 @@ func NewLoopbackEngine() (*Engine, func(), error) {
 // BrowserMaxBitrate is the REMB that limits nothing.
 const BrowserMaxBitrate = browserMaxBitrate
 
-const RembRepeatInterval = rembRepeatInterval
+type RembTicks struct {
+	Measure chan<- time.Time
+	Repeat  chan<- time.Time
+}
+
+func NewHubWithRembTicks(cfg HubConfig) (*Hub, RembTicks) {
+	measure := make(chan time.Time)
+	repeat := make(chan time.Time)
+
+	hub := NewHub(cfg)
+	hub.rembTicks = func() rembTicks { return rembTicks{measure: measure, repeat: repeat, stop: func() {}} }
+
+	return hub, RembTicks{Measure: measure, Repeat: repeat}
+}
 
 const MaxCaptionCiphertext = maxCaptionCiphertext

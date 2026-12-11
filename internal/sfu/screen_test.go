@@ -2,6 +2,7 @@ package sfu_test
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -112,6 +113,12 @@ func pumpMarked(track *webrtc.TrackLocalStaticSample, marker byte) {
 func newShareCall(t *testing.T) *shareCall {
 	t.Helper()
 
+	return newShareCallOn(t, newTestHub)
+}
+
+func newShareCallOn(t *testing.T, newHub func(*testing.T, *sfu.Engine) *sfu.Hub) *shareCall {
+	t.Helper()
+
 	engine, closeEngine, err := sfu.NewLoopbackEngine()
 	if err != nil {
 		t.Fatalf("engine: %v", err)
@@ -119,7 +126,7 @@ func newShareCall(t *testing.T) *shareCall {
 
 	t.Cleanup(closeEngine)
 
-	hub := newTestHub(t, engine)
+	hub := newHub(t, engine)
 	publisher := newTestPeer(t, hub, engine, "alice", false)
 
 	sent := publishOn(t, twccPublisherAPI(t), publisher, sfu.UpstreamMedia, micID, cameraID)
@@ -311,16 +318,8 @@ func TestShareConnectionKeepsItsOwnRemb(t *testing.T) {
 	}
 
 	waitRemb(t, cameraRembs, "a viewer-capped REMB on the camera", func(bitrate float64) bool { return bitrate <= rembCap*1.01 })
-	waitRemb(t, screenRembs, "an unlimited REMB on the share after the camera was capped", func(bitrate float64) bool {
-		return bitrate >= sfu.BrowserMaxBitrate*0.99
-	})
+	waitRemb(t, screenRembs, "an unlimited REMB on the share after the camera was capped", isUnlimited)
 }
-
-// firstRembDelay bounds how long after its first packet a share may wait
-// for its first REMB: well short of the REMB ticker's measurement period.
-const firstRembDelay = 250 * time.Millisecond
-
-const cadenceWindow = 2 * time.Second
 
 // waitPublisherConnected waits until the publisher's connection can send
 // media: its DTLS handshake, which the server finishes first, is done.
@@ -338,10 +337,47 @@ func waitPublisherConnected(t *testing.T, peerConn *webrtc.PeerConnection) {
 	}
 }
 
+func newTickedHub(t *testing.T, engine *sfu.Engine) (*sfu.Hub, sfu.RembTicks) {
+	t.Helper()
+
+	return sfu.NewHubWithRembTicks(testHubConfig(t, engine))
+}
+
+func tickRemb(t *testing.T, ticks chan<- time.Time, which string) {
+	t.Helper()
+
+	select {
+	case ticks <- time.Now():
+	case <-time.After(testTimeout):
+		t.Fatalf("the room's REMB ticker never took its %s tick", which)
+	}
+}
+
+func waitDownOffer(t *testing.T, viewer *testPeer, kind sfu.Kind) {
+	t.Helper()
+
+	deadline := time.After(testTimeout)
+
+	for {
+		select {
+		case offer := <-viewer.out:
+			if isDownOffer(offer) && slices.Contains(offeredKinds(offer), kind) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("the viewer was never offered the %s", kind)
+		}
+	}
+}
+
+func isUnlimited(bitrate float64) bool {
+	return bitrate >= sfu.BrowserMaxBitrate*0.99
+}
+
 // TestShareGetsItsFirstRembWithItsFirstPacket starts a share on a still
 // screen, one frame and nothing after, and checks that the REMB lifting
-// its estimate arrives right after that frame instead of a measurement
-// period later.
+// its estimate comes with the next repeat instead of waiting for a
+// measurement period.
 func TestShareGetsItsFirstRembWithItsFirstPacket(t *testing.T) {
 	t.Parallel()
 
@@ -352,66 +388,45 @@ func TestShareGetsItsFirstRembWithItsFirstPacket(t *testing.T) {
 
 	t.Cleanup(closeEngine)
 
-	publisher := newTestPeer(t, newTestHub(t, engine), engine, "alice", false)
+	hub, ticks := newTickedHub(t, engine)
+	publisher := newTestPeer(t, hub, engine, "alice", false)
+	viewer := newTestPeer(t, hub, engine, "bob", false)
 	sent := publishOn(t, twccPublisherAPI(t), publisher, sfu.UpstreamScreen, screenAudioID, screenID)
 	rembs := watchRembOnPublisher(sent[screenID].sender)
 
 	waitPublisherConnected(t, publisher.localPC(sfu.UpstreamScreen.PCID()))
 
-	frame := media.Sample{Data: bytes.Repeat([]byte{markerOf(screenID)}, frameBytes), Duration: frameInterval}
-	start := time.Now()
-
-	err = sent[screenID].track.WriteSample(frame)
+	err = sent[screenID].track.WriteSample(media.Sample{Data: bytes.Repeat([]byte{markerOf(screenID)}, frameBytes), Duration: frameInterval})
 	if err != nil {
 		t.Fatalf("first frame: %v", err)
 	}
 
-	waitRemb(t, rembs, "an unlimited REMB on the share", func(bitrate float64) bool { return bitrate >= sfu.BrowserMaxBitrate*0.99 })
-
-	if waited := time.Since(start); waited > firstRembDelay {
-		t.Fatalf("the share's first REMB came %v after its first frame, want within %v", waited, firstRembDelay)
-	}
+	waitDownOffer(t, viewer, sfu.KindScreen)
+	tickRemb(t, ticks.Repeat, "repeat")
+	waitRemb(t, rembs, "an unlimited REMB on the share from its first repeat, before any measurement", isUnlimited)
 }
+
+const rembRepeats = 5
 
 func TestShareRembRepeatsBetweenMeasurements(t *testing.T) {
 	t.Parallel()
 
-	call := newShareCall(t)
+	var ticks sfu.RembTicks
+
+	call := newShareCallOn(t, func(t *testing.T, engine *sfu.Engine) *sfu.Hub {
+		t.Helper()
+
+		hub, hubTicks := newTickedHub(t, engine)
+		ticks = hubTicks
+
+		return hub
+	})
 	rembs := watchRembOnPublisher(call.sent[screenID].sender)
 
-	waitRemb(t, rembs, "a first REMB on the share", func(float64) bool { return true })
-
-	var gaps []time.Duration
-
-	last := time.Now()
-	deadline := time.After(cadenceWindow)
-
-	for {
-		select {
-		case _, open := <-rembs:
-			if !open {
-				t.Fatal("the publisher's RTCP reader closed while counting the share's REMBs")
-			}
-
-			now := time.Now()
-			gaps = append(gaps, now.Sub(last))
-			last = now
-
-			continue
-		case <-deadline:
-		}
-
-		break
-	}
-
-	want := int(cadenceWindow/sfu.RembRepeatInterval) * 3 / 4
-	if len(gaps) < want {
-		t.Fatalf("the share got %d REMBs in %v, want at least %d: a route change would leave its estimate at 300 kbps until the next",
-			len(gaps), cadenceWindow, want)
-	}
-
-	if longest := slices.Max(gaps); longest > 3*sfu.RembRepeatInterval {
-		t.Fatalf("the share went %v without a REMB, want at most %v", longest, 3*sfu.RembRepeatInterval)
+	for repeat := range rembRepeats {
+		tickRemb(t, ticks.Repeat, "repeat")
+		waitRemb(t, rembs, fmt.Sprintf("a REMB on the share for repeat %d of %d without a measurement in between: "+
+			"a route change would leave its estimate at 300 kbps until the next", repeat+1, rembRepeats), func(float64) bool { return true })
 	}
 }
 

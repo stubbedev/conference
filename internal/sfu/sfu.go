@@ -217,7 +217,8 @@ type Message struct {
 
 // Hub holds all live rooms.
 type Hub struct {
-	cfg HubConfig
+	cfg       HubConfig
+	rembTicks func() rembTicks
 
 	mu    sync.Mutex
 	rooms map[string]*Room
@@ -241,7 +242,7 @@ type HubConfig struct {
 
 // NewHub creates an empty hub.
 func NewHub(cfg HubConfig) *Hub {
-	return &Hub{cfg: cfg, rooms: map[string]*Room{}, mu: sync.Mutex{}}
+	return &Hub{cfg: cfg, rembTicks: wallRembTicks, rooms: map[string]*Room{}, mu: sync.Mutex{}}
 }
 
 // JoinRoom joins the live room, creating it if necessary.
@@ -620,25 +621,39 @@ func (r *Room) startRembTicker() {
 
 	r.mu.Unlock()
 
-	go func() {
-		measure := time.NewTicker(rembInterval)
-		defer measure.Stop()
+	ticks := r.hub.rembTicks()
 
-		repeat := time.NewTicker(rembRepeatInterval)
-		defer repeat.Stop()
+	go func() {
+		defer ticks.stop()
 
 		for {
 			select {
 			case <-stop:
 				return
-			case <-measure.C:
+			case <-ticks.measure:
 				r.sendRemb(time.Now())
 				r.adaptLayers()
-			case <-repeat.C:
+			case <-ticks.repeat:
 				r.repeatRemb()
 			}
 		}
 	}()
+}
+
+type rembTicks struct {
+	measure <-chan time.Time
+	repeat  <-chan time.Time
+	stop    func()
+}
+
+func wallRembTicks() rembTicks {
+	measure := time.NewTicker(rembInterval)
+	repeat := time.NewTicker(rembRepeatInterval)
+
+	return rembTicks{measure: measure.C, repeat: repeat.C, stop: func() {
+		measure.Stop()
+		repeat.Stop()
+	}}
 }
 
 func (r *Room) sendRemb(now time.Time) {
