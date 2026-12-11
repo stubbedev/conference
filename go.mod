@@ -1,6 +1,6 @@
 module github.com/stubbe/conference
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
@@ -13,7 +13,7 @@ require (
 	github.com/pion/turn/v5 v5.1.4
 	github.com/pion/webrtc/v4 v4.2.29
 	github.com/vithnilica/go-silerovad v0.0.0-20261009220311-dc87378735b7
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.65.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -32,8 +32,8 @@ require (
 	github.com/pion/stun/v4 v4.0.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	modernc.org/libc v1.82.14 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
