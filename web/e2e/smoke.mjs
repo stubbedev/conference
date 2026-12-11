@@ -481,7 +481,7 @@ const videoReceived = (findVideo) => `
   for (const pc of window.__pcs.filter((pc) => pc.signalingState !== 'closed')) {
     for (const r of (await pc.getStats()).values()) {
       if (r.type === 'inbound-rtp' && r.kind === 'video' && r.trackIdentifier === trackId) {
-        return { width: video.videoWidth, rendered: video.getVideoPlaybackQuality().totalVideoFrames, received: r.framesReceived || 0, bytes: r.bytesReceived || 0, frameWidth: r.frameWidth || 0, fps: r.framesPerSecond || 0, lost: r.packetsLost || 0, plis: r.pliCount || 0, freezes: r.freezeCount || 0, dropped: r.framesDropped || 0, keyframes: r.keyFramesDecoded || 0 }
+        return { width: video.videoWidth, rendered: video.getVideoPlaybackQuality().totalVideoFrames, received: r.framesReceived || 0, decoded: r.framesDecoded || 0, bytes: r.bytesReceived || 0, frameWidth: r.frameWidth || 0, fps: r.framesPerSecond || 0, lost: r.packetsLost || 0, plis: r.pliCount || 0, freezes: r.freezeCount || 0, dropped: r.framesDropped || 0, keyframes: r.keyFramesDecoded || 0 }
       }
     }
   }
@@ -508,9 +508,9 @@ async function receivedEncoding({ publisher, sent, viewer, received }) {
       return [rid, { frames: layer.encoded - (before?.encoded ?? 0), bytes: layer.bytes - (before?.bytes ?? 0), width: layer.width, limit: layer.limit }]
     }),
   )
-  if (!viewedBefore || !viewedAfter) return { width: 0, fps: 0, received: null, encoding: null, encodings, stats: viewedAfter }
+  if (!viewedBefore || !viewedAfter) return { width: 0, fps: 0, decoded: 0, received: null, encoding: null, encodings, stats: viewedAfter }
   const counts = { frames: viewedAfter.received - viewedBefore.received, bytes: viewedAfter.bytes - viewedBefore.bytes, width: viewedAfter.frameWidth }
-  return { width: viewedAfter.width, fps: (viewedAfter.rendered - viewedBefore.rendered) / (ENCODING_WINDOW_MS / 1000), received: counts, encoding: closestEncoding(counts, encodings), encodings, stats: viewedAfter }
+  return { width: viewedAfter.width, fps: (viewedAfter.rendered - viewedBefore.rendered) / (ENCODING_WINDOW_MS / 1000), decoded: viewedAfter.decoded - viewedBefore.decoded, received: counts, encoding: closestEncoding(counts, encodings), encodings, stats: viewedAfter }
 }
 
 const describeCounts = ({ frames, bytes, width }) => `${frames} frames, ${bytes} bytes, ${width}px`
@@ -649,16 +649,14 @@ const shareLayersSent = `(async () => {
 
 const shareStream = (publisher, viewer) => ({ publisher, sent: shareLayersSent, viewer, received: screenReceived })
 
-function checkFluidRate(failures, where, share) {
-  const limit = share.encodings[FLUID_SHARE_RID]?.limit
-  if (limit !== 'none') {
-    console.log(`screen share ${where}: ${share.fps.toFixed(1)} fps not judged, the publisher's fluid encoding is limited by ${limit}`)
-    return
-  }
-  check(failures, 'screen share', share.fps >= FLUID_SHARE_MIN_FPS, `the share ${where} plays at ${share.fps.toFixed(1)} fps although the publisher encodes the fluid encoding unhindered`)
+function checkFluidKeepsUp(failures, where, share) {
+  const encoded = share.encodings[FLUID_SHARE_RID]?.frames ?? 0
+  console.log(`screen share ${where}: the viewer decoded ${share.decoded} of the ${encoded} fluid frames the presenter encoded in ${ENCODING_WINDOW_MS / 1000} s`)
+  check(failures, 'screen share', encoded > 0, `the presenter encoded no fluid frame while the share was ${where}: ${JSON.stringify(share.encodings)}`)
+  check(failures, 'screen share', share.decoded >= encoded * FLUID_SHARE_MIN_DECODED, `the share ${where} decoded ${share.decoded} of the ${encoded} frames the presenter encoded in the fluid encoding in the same ${ENCODING_WINDOW_MS / 1000} s, under ${FLUID_SHARE_MIN_DECODED * 100}%`)
 }
 
-const FLUID_SHARE_MIN_FPS = 15
+const FLUID_SHARE_MIN_DECODED = 0.8
 
 const STILL_SETTLE_MS = 4000
 const STILL_WINDOW_MS = 10_000
@@ -695,7 +693,7 @@ async function checkScreenShare(failures, publisher, viewer) {
   const share = shareStream(publisher, viewer)
   const fluid = await settledEncoding('screen share', share, [FLUID_SHARE_RID])
   checkEncoding(failures, 'screen share', 'pinned', fluid, [FLUID_SHARE_RID])
-  checkFluidRate(failures, 'pinned', fluid)
+  checkFluidKeepsUp(failures, 'pinned', fluid)
 
   check(failures, 'screen share', await callJs(viewer, clickTilePin, '(you)', 'Pin to main view'), 'no "Pin to main view" button on the viewer\'s own tile')
   const slow = await settledEncoding('screen share', share, [SLOW_SHARE_RID])
@@ -706,7 +704,7 @@ async function checkScreenShare(failures, publisher, viewer) {
   check(failures, 'screen share', await callJs(viewer, clickTilePin, 'screen', 'Pin to main view'), 'no "Pin to main view" button on the share')
   const back = await settledEncoding('screen share', share, [FLUID_SHARE_RID])
   checkEncoding(failures, 'screen share', 'pinned again', back, [FLUID_SHARE_RID])
-  checkFluidRate(failures, 'pinned again', back)
+  checkFluidKeepsUp(failures, 'pinned again', back)
   await checkSidebarBesidePinned(failures, viewer)
 
   await evalJs(publisher, shareMode('still'))
