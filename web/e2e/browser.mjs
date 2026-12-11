@@ -521,7 +521,6 @@ function joinState() {
   return {
     welcomes: window.__welcomes ?? 0,
     joinScreen: [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Join call' && !b.disabled),
-    previewLive: [...document.querySelectorAll('video')].some((v) => v.srcObject && v.srcObject.getVideoTracks().some((t) => t.readyState === 'live')),
   }
 }
 
@@ -534,30 +533,68 @@ async function waitJoined(browser) {
   throw new Error(`joining did not finish within ${JOINED_TIMEOUT_MS} ms after "Join call" was clicked: ${stage}`)
 }
 
+async function joinReadiness() {
+  const text = document.body.innerText
+  const buttons = [...document.querySelectorAll('button')]
+  const enabled = (label) => buttons.some((b) => b.textContent.trim() === label && !b.disabled)
+  const permission = async (name) => {
+    try {
+      return (await navigator.permissions.query({ name })).state
+    } catch {
+      return 'unknown'
+    }
+  }
+  const permissions = `camera permission ${await permission('camera')}, microphone permission ${await permission('microphone')}`
+  const excerpt = text.slice(0, 300).replaceAll('\n', ' / ')
+  if (text.includes('Could not open this room')) return { stage: 'room config', blocked: true, detail: excerpt }
+  if (document.getElementById('room-password')) return { stage: 'room config', blocked: true, detail: 'the room asks for a password' }
+  if (text.includes('Checking the room')) return { stage: 'room config', blocked: false, detail: 'the room is still being checked' }
+  if (!text.includes('Ready to join?')) return { stage: 'join screen', blocked: false, detail: `the page shows: ${excerpt}` }
+  if (text.includes('Starting your camera and microphone')) return { stage: 'devices and permissions', blocked: false, detail: `the camera and microphone are still starting; ${permissions}` }
+  if (text.includes('You can still join, and turn them on in the call.')) return { stage: 'devices and permissions', blocked: true, detail: `${excerpt}; ${permissions}` }
+  if (enabled('Join without camera and microphone')) return { stage: 'devices', blocked: true, detail: `the browser offers no camera and no microphone; ${permissions}` }
+  if (![...document.querySelectorAll('video')].some((v) => v.srcObject?.getVideoTracks().some((t) => t.readyState === 'live'))) return { stage: 'camera preview', blocked: false, detail: `no live camera track in the preview; ${permissions}` }
+  if (!enabled('Join call')) return { stage: 'join button', blocked: false, detail: excerpt }
+  return { stage: 'ready', blocked: false, detail: '' }
+}
+
+const JOIN_STEP_TIMEOUT_MS = 20_000
+
+async function joinFailure(browser, url, message) {
+  const networkFailures = browser.networkFailures ? browser.networkFailures() : 'not recorded for this browser'
+  const state = { ...(await evalJs(browser, joinScreenState)), networkFailures }
+  return new Error(`${message} on ${url}: ${JSON.stringify(state)}`)
+}
+
+async function waitJoinReady(browser, url) {
+  let stage = null
+  let stuckAfter = 0
+  for (;;) {
+    const state = await callJs(browser, joinReadiness)
+    if (state.stage === 'ready') return
+    if (state.blocked) throw await joinFailure(browser, url, `"Join call" cannot be reached, the ${state.stage} failed: ${state.detail}`)
+    if (state.stage !== stage) {
+      stage = state.stage
+      stuckAfter = Date.now() + JOIN_STEP_TIMEOUT_MS
+    }
+    if (Date.now() > stuckAfter) throw await joinFailure(browser, url, `"Join call" never became clickable, the ${state.stage} never arrived in ${JOIN_STEP_TIMEOUT_MS} ms: ${state.detail}`)
+    await sleep(250)
+  }
+}
+
 // beforeJoin, if given, runs on the join screen before "Join call" is clicked.
 // Joining waits for the camera preview, so the call starts with media, and
 // returns once the server has welcomed the member into the call.
 export async function joinRoom(browser, url, relayTransport = null, beforeJoin = null) {
   await browser.addInitScript(hook(relayTransport))
   await browser.navigate(url)
+  await waitJoinReady(browser, url)
   if (beforeJoin) {
-    for (let t = 0; t < 80; t++) {
-      const state = await callJs(browser, joinState)
-      if (state.joinScreen && state.previewLive) break
-      await sleep(250)
-    }
     await beforeJoin(browser)
+    await waitJoinReady(browser, url)
   }
-  for (let t = 0; t < 80; t++) {
-    if ((await callJs(browser, joinState)).previewLive && (await callJs(browser, clickJoin, 'Join call'))) {
-      await waitJoined(browser)
-      return
-    }
-    await sleep(250)
-  }
-  const networkFailures = browser.networkFailures ? browser.networkFailures() : 'not recorded for this browser'
-  const state = { ...(await evalJs(browser, joinScreenState)), networkFailures }
-  throw new Error(`"Join call" never became clickable on ${url}: ${JSON.stringify(state)}`)
+  if (!(await callJs(browser, clickJoin, 'Join call'))) throw await joinFailure(browser, url, '"Join call" was clickable and then was not')
+  await waitJoined(browser)
 }
 
 // What the join screen shows when it cannot be passed: the preview's
