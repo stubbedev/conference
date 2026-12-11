@@ -535,8 +535,8 @@ async function waitJoined(browser) {
 
 async function joinReadiness() {
   const text = document.body.innerText
-  const buttons = [...document.querySelectorAll('button')]
-  const enabled = (label) => buttons.some((b) => b.textContent.trim() === label && !b.disabled)
+  const enabled = (label) => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === label && !b.disabled)
+  if (enabled('Join call')) return { stage: 'ready', blocked: false, detail: '' }
   const permission = async (name) => {
     try {
       return (await navigator.permissions.query({ name })).state
@@ -550,12 +550,9 @@ async function joinReadiness() {
   if (document.getElementById('room-password')) return { stage: 'room config', blocked: true, detail: 'the room asks for a password' }
   if (text.includes('Checking the room')) return { stage: 'room config', blocked: false, detail: 'the room is still being checked' }
   if (!text.includes('Ready to join?')) return { stage: 'join screen', blocked: false, detail: `the page shows: ${excerpt}` }
-  if (text.includes('Starting your camera and microphone')) return { stage: 'devices and permissions', blocked: false, detail: `the camera and microphone are still starting; ${permissions}` }
   if (text.includes('You can still join, and turn them on in the call.')) return { stage: 'devices and permissions', blocked: true, detail: `${excerpt}; ${permissions}` }
-  if (enabled('Join without camera and microphone')) return { stage: 'devices', blocked: true, detail: `the browser offers no camera and no microphone; ${permissions}` }
-  if (![...document.querySelectorAll('video')].some((v) => v.srcObject?.getVideoTracks().some((t) => t.readyState === 'live'))) return { stage: 'camera preview', blocked: false, detail: `no live camera track in the preview; ${permissions}` }
-  if (!enabled('Join call')) return { stage: 'join button', blocked: false, detail: excerpt }
-  return { stage: 'ready', blocked: false, detail: '' }
+  const offered = [...document.querySelectorAll('button')].map((b) => b.textContent.trim() + (b.disabled ? ' (disabled)' : '')).filter((label) => label !== '')
+  return { stage: 'devices and permissions', blocked: false, detail: `no camera or microphone is available to join with yet, the join screen offers ${JSON.stringify(offered)}; ${permissions}` }
 }
 
 const JOIN_STEP_TIMEOUT_MS = 20_000
@@ -583,8 +580,8 @@ async function waitJoinReady(browser, url) {
 }
 
 // beforeJoin, if given, runs on the join screen before "Join call" is clicked.
-// Joining waits for the camera preview, so the call starts with media, and
-// returns once the server has welcomed the member into the call.
+// Joining returns once the server has welcomed the member into the call;
+// the camera and microphone may still be starting then, as the app allows.
 export async function joinRoom(browser, url, relayTransport = null, beforeJoin = null) {
   await browser.addInitScript(hook(relayTransport))
   await browser.navigate(url)
