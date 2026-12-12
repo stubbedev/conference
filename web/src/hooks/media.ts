@@ -94,10 +94,6 @@ export function deviceNoun(kind: DeviceKind): string {
   return DEVICE_LABELS[kind].toLowerCase()
 }
 
-export function blurToggleLabel(blur: boolean): string {
-  return blur ? 'Turn off background blur' : 'Blur background'
-}
-
 // A phone or tablet, told by its user agent because no API reveals what
 // it stands for here: one camera open at a time, cameras known by the
 // way they face while their ids repeat (Android) or rotate (iOS), and

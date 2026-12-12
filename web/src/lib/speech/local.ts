@@ -17,24 +17,24 @@ import { errorMessage } from '@/lib/errors'
 import type { RoomClient } from '@/lib/sfu'
 import { Awaited } from '@/lib/speech/awaited'
 import { clauses } from '@/lib/speech/clauses'
+import { Echoes, type Span } from '@/lib/speech/echo'
 import type { Engines, Segmenter } from '@/lib/speech/engines'
 import { invented } from '@/lib/speech/invented'
 import { nextRunAt, Pace } from '@/lib/speech/pace'
 import { Recent } from '@/lib/speech/recent'
 import { ResourceSlot } from '@/lib/speech/resource-slot'
-import { Sentences, type Line } from '@/lib/speech/sentences'
+import { EARLIER_SENTENCES, Sentences, type Line } from '@/lib/speech/sentences'
 import { MIN_UTTERANCE_SAMPLES, RATE, type Segment } from '@/lib/speech/vad'
 import { WarmUps } from '@/lib/speech/warm-ups'
 import { webgpuAvailable } from '@/lib/speech/webgpu'
 import { MicCapture } from '@/lib/translate/capture'
-import { PROVIDES_NOTHING, type CaptionLine, type LangPrefs, type RoomMessage, type TranslationLevel, type TranslationLine, type TranslatorStatus } from '@/lib/translate/types'
+import { isFor, PROVIDES_NOTHING, type CaptionLine, type LangPrefs, type RoomMessage, type TranslationLevel, type TranslationLine, type TranslatorStatus } from '@/lib/translate/types'
 import type { Translator, TranslatorEvents } from '@/lib/translate/translator'
 import { VoicePlayer } from '@/lib/translate/voice'
 
 const QUEUED_UTTERANCES = 8
 const HOLD_MS = 1_500
 const TRANSLATION_WAIT_MS = 5_000
-const EARLIER_SENTENCES = 8
 const INTERIM_TRANSCRIPTION_GAP_MS = 1_000
 const INTERIM_TRANSLATION_GAP_MS = 1_500
 const REMEMBERED_TRANSLATIONS = 64
@@ -77,6 +77,7 @@ export class LocalTranslator implements Translator {
   private readonly translations = new Recent<string>(REMEMBERED_TRANSLATIONS)
   private interimTranscriptionAfter = 0
   private readonly spoken = new Recent<true>(REMEMBERED_SPOKEN)
+  private readonly echoes = new Echoes()
   private readonly voices = new Map<string, MediaStreamTrack>()
   private readonly unvoiced = new Set<string>()
   private readonly voiceless = new Set<string>()
@@ -287,22 +288,32 @@ export class LocalTranslator implements Translator {
     if (this.stopped || !this.canTranscribe) return
     this.clearHold()
 
+    if (segment.kind === 'stopped') {
+      this.transcribing = this.transcribing.then(() => {
+        if (!this.stopped) this.expire()
+      })
+      return
+    }
+
+    const until = performance.now()
+    const heard = { from: until - (segment.audio.length / RATE) * 1000, until }
     if (segment.kind === 'partial') {
-      if (this.queued > 0 || performance.now() < this.interimTranscriptionAfter) return
-      this.queue(segment.audio, (text) => this.sentences.partial(text))
+      if (this.queued > 0 || until < this.interimTranscriptionAfter) return
+      this.queue(segment.audio, heard, (text) => this.sentences.partial(text))
       return
     }
 
     if (segment.audio.length < MIN_UTTERANCE_SAMPLES || this.queued >= QUEUED_UTTERANCES) return
-    this.queue(segment.audio, (text) => this.sentences.utterance(text), true)
+    const { cut } = segment
+    this.queue(segment.audio, heard, (text) => this.sentences.utterance(text, cut), true)
   }
 
-  private queue(audio: Int16Array, line: (text: string) => Line | null, utterance = false): void {
+  private queue(audio: Int16Array, heard: Span, line: (text: string) => Line | null, utterance = false): void {
     this.queued += 1
     this.transcribing = this.transcribing
       .then(async () => {
         const started = performance.now()
-        const text = await this.transcribe(audio, utterance)
+        const text = await this.transcribe(audio, heard, utterance)
         this.setCaptioning(true)
         if (!utterance) {
           const finished = performance.now()
@@ -319,7 +330,7 @@ export class LocalTranslator implements Translator {
       })
   }
 
-  private async transcribe(audio: Int16Array, utterance: boolean): Promise<string | null> {
+  private async transcribe(audio: Int16Array, heard: Span, utterance: boolean): Promise<string | null> {
     const lang = this.selfPrefs.lang
     const seconds = audio.length / RATE
     const started = performance.now()
@@ -332,7 +343,7 @@ export class LocalTranslator implements Translator {
       void this.keepUp()
     }
 
-    if (!text || (await invented(text))) return null
+    if (!text || (await invented(text)) || this.echoes.echoes(text, heard)) return null
     return text
   }
 
@@ -512,10 +523,12 @@ export class LocalTranslator implements Translator {
     const line: Translation = { speaker: caption.speaker, segId: caption.segId, sourceLang: caption.lang, lang: target, text, final: caption.final }
     const self = this.client?.memberId
     if (share && self) void this.client?.sendCaption({ k: 'translation', by: self, ...line })
-    if (target === this.selfPrefs.lang) this.show({ k: 'caption', ...line })
+    this.show({ k: 'caption', ...line })
   }
 
   private show(line: RoomMessage): void {
+    const self = this.client?.memberId
+    if (!self || !isFor(line, { id: self, lang: this.selfPrefs.lang })) return
     if (line.k === 'translation' && !line.final && this.spoken.get(line.segId)) return
     this.events.onCaption(line)
     if (line.final && this.selfPrefs.voice) void this.speak(line.speaker, line.segId, line.text)
@@ -532,7 +545,9 @@ export class LocalTranslator implements Translator {
       for (const voiced of pending) {
         const { pcm, rate } = await voiced
         if (this.stopped || !this.player) return
-        this.player.play(speaker, pcm, rate)
+        const { startsIn, endsIn } = this.player.play(speaker, pcm, rate)
+        const now = performance.now()
+        this.echoes.play(segId, text, { from: now + startsIn * 1000, until: now + endsIn * 1000 })
         this.setVoiced(speaker, true)
       }
     } catch (error) {

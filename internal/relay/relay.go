@@ -9,8 +9,9 @@
 // bound to a live call member and stop working when the member leaves.
 //
 // The relay's UDP sockets carry the same bursts of video as the SFU's
-// and are sized like them: the listening socket, which every member
-// relaying over UDP sends to, and the relay socket of each allocation,
+// and are sized like them: the listening sockets, one per host address
+// so that each answers from the address it was asked on, which every
+// member relaying over UDP sends to, and the relay socket of each allocation,
 // which the SFU sends that member's video to. TURN over TCP needs none
 // of it: a full buffer there holds the sender back and drops nothing.
 package relay
@@ -23,13 +24,17 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"strconv"
 	"syscall"
 
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/turn/v5"
 
+	"github.com/stubbe/conference/internal/hostaddr"
 	"github.com/stubbe/conference/internal/recvbuf"
 )
 
@@ -46,6 +51,7 @@ var (
 	errNoFamily      = errors.New("relay: the SFU has no address in the requested family")
 	errNotUDPAddress = errors.New("relay: not a UDP address")
 	errNoPickedPort  = errors.New("relay: no port the kernel picked was free over both UDP and TCP")
+	errNoHostAddrs   = errors.New("relay: no host address left to listen on")
 )
 
 // Config locates the TURN listeners.
@@ -122,22 +128,27 @@ func (c *Credentials) password(username string) string {
 // Listener holds the TURN sockets, bound before the server runs so that
 // the credentials it hands out name the port it really got.
 type Listener struct {
-	packet  net.PacketConn
+	packets []net.PacketConn
 	stream  net.Listener
 	sockets *recvbuf.Sizer
 	creds   *Credentials
 }
 
-// Listen binds UDP and TCP, dual-stack, on cfg.Port, or on one port the
-// kernel picks for both when cfg.Port is 0. Its UDP sockets are sized by
-// sockets.
+// Listen binds UDP on each of the host's addresses and TCP, dual-stack,
+// on cfg.Port, or on one port the kernel picks for all of them when
+// cfg.Port is 0. Its UDP sockets are sized by sockets.
 func Listen(ctx context.Context, cfg Config, sockets *recvbuf.Sizer) (*Listener, error) {
-	packet, stream, port, err := listenPair(ctx, sockets, cfg.Port)
+	addrs, err := hostAddrs()
 	if err != nil {
 		return nil, err
 	}
 
-	listener := &Listener{packet: packet, stream: stream, sockets: sockets, creds: nil}
+	packets, stream, port, err := listenPair(ctx, sockets, addrs, cfg.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	listener := &Listener{packets: packets, stream: stream, sockets: sockets, creds: nil}
 
 	listener.creds, err = NewCredentials(Config{Port: port, TLSHost: cfg.TLSHost})
 	if err != nil {
@@ -151,7 +162,7 @@ func Listen(ctx context.Context, cfg Config, sockets *recvbuf.Sizer) (*Listener,
 
 // Close releases the sockets of a listener that is not served.
 func (l *Listener) Close() error {
-	err := errors.Join(l.packet.Close(), l.stream.Close())
+	err := errors.Join(closeAll(l.packets), l.stream.Close())
 	if err != nil {
 		return fmt.Errorf("relay: close listener %s: %w", l.stream.Addr(), err)
 	}
@@ -171,46 +182,102 @@ func (l *Listener) Credentials() *Credentials {
 
 const pickedPortAttempts = 8
 
-func listenPair(ctx context.Context, sockets *recvbuf.Sizer, port int) (net.PacketConn, net.Listener, int, error) {
+func listenPair(ctx context.Context, sockets *recvbuf.Sizer, addrs []netip.Addr, port int) ([]net.PacketConn, net.Listener, int, error) {
 	if port != 0 {
-		return bindPair(ctx, sockets, port)
+		return bindPair(ctx, sockets, addrs, port)
 	}
 
 	for range pickedPortAttempts {
-		packet, stream, picked, err := bindPair(ctx, sockets, 0)
+		packets, stream, picked, err := bindPair(ctx, sockets, addrs, 0)
 		if !errors.Is(err, syscall.EADDRINUSE) {
-			return packet, stream, picked, err
+			return packets, stream, picked, err
 		}
 	}
 
 	return nil, nil, 0, fmt.Errorf("%w after %d attempts", errNoPickedPort, pickedPortAttempts)
 }
 
-func bindPair(ctx context.Context, sockets *recvbuf.Sizer, port int) (net.PacketConn, net.Listener, int, error) {
-	packet, err := listenMedia(ctx, sockets, "udp", net.JoinHostPort("", strconv.Itoa(port)))
+func bindPair(ctx context.Context, sockets *recvbuf.Sizer, addrs []netip.Addr, port int) ([]net.PacketConn, net.Listener, int, error) {
+	packets, port, err := bindPackets(ctx, sockets, addrs, port)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 
-	local, err := addrPort(packet.LocalAddr())
-	if err != nil {
-		_ = packet.Close()
-
-		return nil, nil, 0, err
-	}
-
-	addr := net.JoinHostPort("", strconv.Itoa(int(local.Port())))
+	addr := net.JoinHostPort("", strconv.Itoa(port))
 
 	var listenConfig net.ListenConfig
 
 	stream, err := listenConfig.Listen(ctx, "tcp", addr)
 	if err != nil {
-		_ = packet.Close()
+		_ = closeAll(packets)
 
 		return nil, nil, 0, fmt.Errorf("relay: listen tcp %s: %w", addr, err)
 	}
 
-	return packet, stream, int(local.Port()), nil
+	return packets, stream, port, nil
+}
+
+func bindPackets(ctx context.Context, sockets *recvbuf.Sizer, addrs []netip.Addr, port int) ([]net.PacketConn, int, error) {
+	packets := make([]net.PacketConn, 0, len(addrs))
+
+	for _, addr := range addrs {
+		packet, err := listenMedia(ctx, sockets, udpNetwork(addr), net.JoinHostPort(addr.String(), strconv.Itoa(port)))
+		if hostaddr.LeftHost(err) {
+			log.Printf("relay: %s left the host between listing and binding it, not listening on it", addr)
+
+			continue
+		}
+
+		if err != nil {
+			_ = closeAll(packets)
+
+			return nil, 0, err
+		}
+
+		packets = append(packets, packet)
+
+		if port != 0 {
+			continue
+		}
+
+		local, err := addrPort(packet.LocalAddr())
+		if err != nil {
+			_ = closeAll(packets)
+
+			return nil, 0, err
+		}
+
+		port = int(local.Port())
+	}
+
+	if len(packets) == 0 {
+		return nil, 0, fmt.Errorf("%w: %v", errNoHostAddrs, addrs)
+	}
+
+	return packets, port, nil
+}
+
+func hostAddrs() ([]netip.Addr, error) {
+	system, err := stdnet.NewNet()
+	if err != nil {
+		return nil, fmt.Errorf("relay: network interfaces: %w", err)
+	}
+
+	addrs, err := hostaddr.List(system, func(*transport.Interface, netip.Addr) bool { return true })
+	if err != nil {
+		return nil, fmt.Errorf("relay: host addresses: %w", err)
+	}
+
+	return addrs, nil
+}
+
+func closeAll(packets []net.PacketConn) error {
+	errs := make([]error, 0, len(packets))
+	for _, packet := range packets {
+		errs = append(errs, packet.Close())
+	}
+
+	return errors.Join(errs...)
 }
 
 // Server is a running TURN server.
@@ -250,11 +317,7 @@ func (l *Listener) serve(media []MediaAddr, live func(memberID string) bool) (*S
 
 			return attrs.Username, key, true
 		},
-		PacketConnConfigs: []turn.PacketConnConfig{{
-			PacketConn:            l.packet,
-			RelayAddressGenerator: relays,
-			PermissionHandler:     relays.permits,
-		}},
+		PacketConnConfigs: packetConfigs(l.packets, relays),
 		ListenerConfigs: []turn.ListenerConfig{{
 			Listener:              l.stream,
 			RelayAddressGenerator: relays,
@@ -266,6 +329,19 @@ func (l *Listener) serve(media []MediaAddr, live func(memberID string) bool) (*S
 	}
 
 	return &Server{turn: server}, nil
+}
+
+func packetConfigs(packets []net.PacketConn, relays *sfuRelay) []turn.PacketConnConfig {
+	configs := make([]turn.PacketConnConfig, 0, len(packets))
+	for _, packet := range packets {
+		configs = append(configs, turn.PacketConnConfig{
+			PacketConn:            packet,
+			RelayAddressGenerator: relays,
+			PermissionHandler:     relays.permits,
+		})
+	}
+
+	return configs
 }
 
 // Close stops the listeners and every allocation.

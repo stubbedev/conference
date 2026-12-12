@@ -95,7 +95,7 @@ func TestALongTranslationIsVoicedInPiecesSentInOrder(t *testing.T) {
 
 	started := time.Now()
 
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), mustLanguage(t, opened.settings, "en"), "hallo", nil)
+	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), mustLanguage(t, opened.settings, "en"), line{seq: 0, text: "hallo"}, nil)
 
 	if got := sentPieces(out); !slices.Equal(got, speechPieces(longGerman)) {
 		t.Fatalf("sent %q, want the pieces in order", got)

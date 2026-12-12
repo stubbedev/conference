@@ -12,6 +12,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,33 @@ const (
 	noSpeechThreshold = 0.6
 	logprobThreshold  = -1.0
 )
+
+type route int
+
+const (
+	routeTranscriptions route = iota
+	routeChatCompletions
+	routeOllamaChat
+	routeSpeech
+	routeTasksRun
+)
+
+func (r route) on(base *url.URL) *url.URL {
+	switch r {
+	case routeTranscriptions:
+		return base.JoinPath("audio", "transcriptions")
+	case routeChatCompletions:
+		return base.JoinPath("chat", "completions")
+	case routeOllamaChat:
+		return base.JoinPath("api", "chat")
+	case routeSpeech:
+		return base.JoinPath("audio", "speech")
+	case routeTasksRun:
+		return base.JoinPath("tasks", "run")
+	}
+
+	panic(fmt.Sprintf("route %d is none of the engine routes", r))
+}
 
 type speech struct {
 	pcm  []byte
@@ -199,7 +227,7 @@ func (e *httpEngines) transcribe(ctx context.Context, audio []int16, lang langua
 
 	var reply transcriptionReply
 
-	err = e.call(ctx, transcription, e.settings.transcription, "/audio/transcriptions", contentType, body, &reply)
+	err = e.call(ctx, transcription, e.settings.transcription, routeTranscriptions, contentType, body, &reply)
 	if err != nil {
 		return "", err
 	}
@@ -252,7 +280,7 @@ func (e *httpEngines) translate(ctx context.Context, text string, source, target
 	if use.provider == openAICompatible {
 		var reply chatReply
 
-		err := e.callJSON(ctx, translation, use, "/chat/completions", chatRequest{Model: use.model, Messages: messages}, &reply)
+		err := e.callJSON(ctx, translation, use, routeChatCompletions, chatRequest{Model: use.model, Messages: messages}, &reply)
 		if err != nil {
 			return "", err
 		}
@@ -266,7 +294,7 @@ func (e *httpEngines) translate(ctx context.Context, text string, source, target
 
 	var reply ollamaReply
 
-	err := e.callJSON(ctx, translation, use, "/api/chat", ollamaRequest{
+	err := e.callJSON(ctx, translation, use, routeOllamaChat, ollamaRequest{
 		Model:    use.model,
 		Stream:   false,
 		Think:    false,
@@ -293,7 +321,7 @@ func (e *httpEngines) speak(ctx context.Context, text string, lang language, cho
 
 	var reply bytes.Buffer
 
-	err = e.call(ctx, voice, e.settings.voice, "/audio/speech", "application/json", bytes.NewReader(payload), &reply)
+	err = e.call(ctx, voice, e.settings.voice, routeSpeech, "application/json", bytes.NewReader(payload), &reply)
 	if err != nil {
 		return speech{}, err
 	}
@@ -375,7 +403,7 @@ func (e *httpEngines) convert(ctx context.Context, stock []byte, own *reference)
 
 	var reply convertReply
 
-	err := e.callJSON(ctx, conversion, *e.settings.conversion, "/tasks/run", request, &reply)
+	err := e.callJSON(ctx, conversion, *e.settings.conversion, routeTasksRun, request, &reply)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -454,17 +482,19 @@ func (e *httpEngines) stockVoice(lang language, choice voiceChoice) (string, err
 	return name, nil
 }
 
-func (e *httpEngines) callJSON(ctx context.Context, use purpose, target engine, path string, request, reply any) error {
+func (e *httpEngines) callJSON(ctx context.Context, use purpose, target engine, api route, request, reply any) error {
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return fmt.Errorf("%s: encode the request: %w", use, err)
 	}
 
-	return e.call(ctx, use, target, path, "application/json", bytes.NewReader(payload), reply)
+	return e.call(ctx, use, target, api, "application/json", bytes.NewReader(payload), reply)
 }
 
-func (e *httpEngines) call(ctx context.Context, use purpose, target engine, path, contentType string, body io.Reader, reply any) error {
-	address := target.endpoint.JoinPath(path)
+func (e *httpEngines) call(
+	ctx context.Context, use purpose, target engine, api route, contentType string, body io.Reader, reply any,
+) error {
+	address := api.on(target.endpoint)
 	endpoint := address.Redacted()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, address.String(), body)

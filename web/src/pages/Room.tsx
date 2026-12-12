@@ -7,7 +7,7 @@ import { ControlsBar } from '@/components/ControlsBar'
 import { DiagnosticsPanel } from '@/components/DiagnosticsPanel'
 import { ErrorScreen } from '@/components/ErrorScreen'
 import { HudBackdrop } from '@/components/HudBackdrop'
-import { DeviceSettingsPopover } from '@/components/MediaSettings'
+import { DeviceSettingsPanel } from '@/components/MediaSettings'
 import { MeetingReady } from '@/components/MeetingReady'
 import { MemberAnnouncer } from '@/components/MemberAnnouncer'
 import type { OwnVoiceControls } from '@/components/OwnVoiceRecorder'
@@ -134,7 +134,7 @@ export default function Room() {
     onReconnected: people.keepPresent,
     onLost: people.reset,
   })
-  usePreferredLayers(clientRef, live, clientGeneration, allTiles, pinnedKey)
+  usePreferredLayers(clientRef, live, clientGeneration, allTiles, layout.mainKey)
   useShortcuts(phase, { toggleMic, toggleCam, toggleChat: panel.toggleChat, toggleFullscreen })
 
   const passwordProtected = Boolean(roomInfo?.requiresPassword)
@@ -175,9 +175,9 @@ export default function Room() {
     ],
   )
 
-  const settingsPopover = useMemo(
+  const settingsPanel = useMemo(
     () => (
-      <DeviceSettingsPopover
+      <DeviceSettingsPanel
         devices={media.devices}
         selected={devicePrefs}
         hasMic={media.hasMic}
@@ -259,7 +259,7 @@ export default function Room() {
           name={displayName}
           mic={controls.mic}
           cam={controls.cam}
-          blur={devicePrefs.blur}
+          blur={media.blur}
           canBlur={canBlur}
           onNameChange={setDisplayName}
           onToggleMic={toggleMic}
@@ -285,6 +285,8 @@ export default function Room() {
 
   if (phase === 'joining') return <JoiningScreen />
 
+  const controlsOver = fullscreen || (layout.phone && layout.mainTile !== null && !panel.sidebar)
+
   return (
     <div className="relative flex h-dvh flex-col bg-muted/40">
       <RoomHeader
@@ -306,7 +308,7 @@ export default function Room() {
         }
       />
 
-      <div className="relative flex min-h-0 flex-1">
+      <div className="relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_auto] grid-rows-[minmax(0,1fr)]">
         <Stage
           layout={layout}
           selfMember={selfMember}
@@ -317,6 +319,7 @@ export default function Room() {
           translations={translations}
           speaker={devicePrefs.speaker}
           volume={devicePrefs.volume}
+          controlsOver={controlsOver}
         />
 
         {panel.sidebar && (
@@ -349,12 +352,13 @@ export default function Room() {
         micAvailable={media.micAvailable}
         camAvailable={media.camAvailable}
         share={shareState(controls.sharing, shareStarting)}
-        blur={devicePrefs.blur}
+        blur={media.blur}
         canBlur={canBlur}
         onBlur={media.onToggleBlur}
         chatOpen={panel.chatOpen}
         unread={panel.unread}
         fullscreen={fullscreen}
+        overlay={controlsOver}
         canShare={canShare}
         canRecord={recording.canRecord}
         recording={recording.recording}
@@ -368,9 +372,8 @@ export default function Room() {
         onLeave={leave}
         onToggleChat={panel.toggleChat}
         onToggleFullscreen={toggleFullscreen}
-      >
-        {settingsPopover}
-      </ControlsBar>
+        settings={settingsPanel}
+      />
       {allTiles.map((tile) => {
         const heard = heardThrough(tile, translations)
         if (heard.through === 'own') return null

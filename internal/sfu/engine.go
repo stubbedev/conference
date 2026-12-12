@@ -14,6 +14,7 @@ package sfu
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 
@@ -21,9 +22,10 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/interceptor/pkg/report"
-	"github.com/pion/transport/v4"
+	"github.com/pion/transport/v5"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/stubbe/conference/internal/hostaddr"
 	"github.com/stubbe/conference/internal/recvbuf"
 	"github.com/stubbe/conference/internal/relay"
 )
@@ -157,14 +159,57 @@ func newSettingEngine(
 		}
 	}
 
-	mux, err := ice.NewMultiUDPMuxFromPort(udpPort, ice.UDPMuxFromPortWithNet(sockets))
+	mux, err := listenMux(sockets, udpPort)
 	if err != nil {
-		return settingEngine, nil, noop, fmt.Errorf("sfu: ice mux on port %d: %w", udpPort, err)
+		return settingEngine, nil, noop, err
 	}
 
 	settingEngine.SetICEUDPMux(mux)
 
 	return settingEngine, mediaAddrs(mux.GetListenAddresses(), externalIPs), func() { _ = mux.Close() }, nil
+}
+
+func listenMux(sockets transport.Net, udpPort int) (*ice.MultiUDPMuxDefault, error) {
+	addrs, err := hostaddr.List(sockets, muxCandidate)
+	if err != nil {
+		return nil, fmt.Errorf("sfu: ice mux addresses: %w", err)
+	}
+
+	muxes := make([]ice.UDPMux, 0, len(addrs))
+
+	for _, addr := range addrs {
+		local := &net.UDPAddr{IP: addr.AsSlice(), Port: udpPort, Zone: addr.Zone()}
+
+		conn, listenErr := sockets.ListenUDP("udp", local)
+		if hostaddr.LeftHost(listenErr) {
+			log.Printf("sfu: ice mux: %s left the host between listing and binding it, not listening on it", addr)
+
+			continue
+		}
+
+		if listenErr != nil {
+			for _, mux := range muxes {
+				_ = mux.Close()
+			}
+
+			return nil, fmt.Errorf("sfu: ice mux on %s: %w", local, listenErr)
+		}
+
+		muxes = append(muxes, ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn, Net: sockets}))
+	}
+
+	return ice.NewMultiUDPMuxDefault(muxes...), nil
+}
+
+func muxCandidate(iface *transport.Interface, addr netip.Addr) bool {
+	switch {
+	case iface.Flags&net.FlagLoopback != 0 || addr.IsLoopback():
+		return false
+	case addr.Is4():
+		return true
+	default:
+		return !netip.MustParsePrefix("::/96").Contains(addr) && !netip.MustParsePrefix("fec0::/10").Contains(addr)
+	}
 }
 
 // mediaAddrs pairs what the SFU announces with where it listens. With

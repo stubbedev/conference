@@ -11,7 +11,8 @@
   { "type": "member-joined", "id": "cy", "short": 3, "name": "Cy", "replaces": "cy-before" },
   { "type": "member-left", "id": "cy" },
   { "type": "member-state", "id": "bo", "mic": true, "cam": false, "sharing": true },
-  { "type": "error", "code": "record-busy", "text": "sfu: the call is already being recorded" },
+  { "type": "error", "pc": null, "code": "record-busy", "text": "sfu: the call is already being recorded" },
+  { "type": "error", "pc": "up-screen", "code": "srd", "text": "sfu: bad request" },
   { "type": "recording", "from": "bo", "on": true },
   { "type": "translating", "from": "anna", "on": false },
   { "type": "layers", "pc": "up", "mid": "1", "active": [true, false, true] },
@@ -41,5 +42,6 @@
       "usernameFragment": null
     }
   },
+  { "type": "close", "pc": "down-bo" },
   { "type": "translate-token", "token": "speech-token" }
 ]

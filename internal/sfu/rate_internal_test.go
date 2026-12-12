@@ -403,7 +403,9 @@ func TestShareStartingLossyBacksOffToWhatItCarried(t *testing.T) {
 	tick := time.Unix(1000, 0)
 	now := tick.Add(rembInterval)
 
-	layer := newUpLayer(nil, now.Add(-flowFor))
+	layer := newUpLayer(nil)
+	layer.carried(now.Add(-flowFor))
+
 	screen := simulcastTrack(trackKey{up: UpstreamScreen, mid: "0"}, KindScreen)
 	screen.layers[layerHigh] = layer
 

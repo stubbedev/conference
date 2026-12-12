@@ -107,9 +107,15 @@ test('tuning a share leaves its encodings and the rest of the sender parameters 
 test('a share is paused and resumed by layer like a camera', () => {
   const sent = demandParameters(parameters(screenLayers('VP8')), [true, false, false])
   assert.deepEqual(
-    sent.encodings.map((encoding) => [encoding.rid, encoding.active]),
+    sent?.encodings.map((encoding) => [encoding.rid, encoding.active ?? true]),
     [['l', true], ['h', false]],
   )
+})
+
+test('a demand the encodings already meet is not applied, as a share announced with both of its encodings running', () => {
+  assert.equal(demandParameters(parameters(screenLayers('VP8')), [true, false, true]), null)
+  assert.equal(demandParameters(parameters(HD.map((layer) => ({ ...layer, active: true }))), [true, true, true]), null)
+  assert.equal(demandParameters(parameters(HD.map((layer, index) => ({ ...layer, active: index !== 1 }))), [true, false, true]), null)
 })
 
 test('a camera captured beyond 1080p asks for no more than a 1080p one', () => {
@@ -188,7 +194,7 @@ test('relayering leaves what the layers do not describe alone', () => {
 test('layers nobody watches are paused and the ones someone wants run', () => {
   const sent = demandParameters(parameters(HD.map((layer) => ({ ...layer, active: true }))), [true, false, true])
   assert.deepEqual(
-    sent.encodings.map((encoding) => [encoding.rid, encoding.active]),
+    sent?.encodings.map((encoding) => [encoding.rid, encoding.active]),
     [['l', true], ['m', false], ['h', true]],
   )
 })
@@ -196,14 +202,15 @@ test('layers nobody watches are paused and the ones someone wants run', () => {
 test('layer demand is matched by rid and leaves the bitrate caps alone', () => {
   const sent = demandParameters(parameters([{ rid: 'h', maxBitrate: 1 }, { rid: 'l', maxBitrate: 2 }]), [true, true, false])
   assert.deepEqual(
-    sent.encodings.map((encoding) => [encoding.rid, encoding.active, encoding.maxBitrate]),
+    sent?.encodings.map((encoding) => [encoding.rid, encoding.active ?? true, encoding.maxBitrate]),
     [['h', false, 1], ['l', true, 2]],
   )
 })
 
 test('an encoding without a layer rid is left as it is', () => {
-  const sent = demandParameters(parameters([{ maxBitrate: 5 }]), [false, false, false])
-  assert.deepEqual(sent.encodings, [{ maxBitrate: 5 }])
+  assert.equal(demandParameters(parameters([{ maxBitrate: 5 }]), [false, false, false]), null)
+  const sent = demandParameters(parameters([{ maxBitrate: 5 }, { rid: 'l', maxBitrate: 6 }]), [false, false, false])
+  assert.deepEqual(sent?.encodings, [{ maxBitrate: 5 }, { rid: 'l', maxBitrate: 6, active: false }])
 })
 
 const VP8 = { mimeType: 'video/VP8', clockRate: 90000 }

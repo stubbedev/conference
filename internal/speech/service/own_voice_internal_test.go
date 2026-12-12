@@ -83,10 +83,9 @@ func sentence(t *testing.T, opened *session, choice voiceChoice, seconds int) fi
 	t.Helper()
 
 	return final{
-		seg:   0,
+		event: vad.Utterance{Audio: make([]int16, seconds*vad.Rate), Cut: vad.Silence},
 		lang:  mustLanguage(t, opened.settings, "de"),
 		voice: choice,
-		audio: make([]int16, seconds*vad.Rate),
 		own:   nil,
 	}
 }
@@ -124,7 +123,7 @@ func TestOwnVoiceFallsBackToTheStockVoice(t *testing.T) {
 	job := sentence(t, opened, voiceOwn, 1)
 	job.own = &reference{wav: []byte("RIFF"), text: "hallo", stock: voiceFemale}
 
-	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), "hallo", nil)
+	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: "hallo"}, nil)
 
 	if got := engines.seen(); !slices.Equal(got, []bool{true, false}) {
 		t.Fatalf("voice calls %v, want the cloned one then the stock one", got)
@@ -148,7 +147,7 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 	opened.setVoiceTargets([]string{})
 
 	english := mustLanguage(t, opened.settings, "en")
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, "hallo", nil)
+	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: "hallo"}, nil)
 
 	out.waitFor(t, finalCaption("en"))
 
@@ -157,7 +156,7 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 	}
 
 	opened.setVoiceTargets(nil)
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, "hallo", nil)
+	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: "hallo"}, nil)
 
 	if calls := engines.seen(); len(calls) != 1 {
 		t.Fatalf("without voiceTargets every target is spoken; got %d calls", len(calls))
@@ -448,7 +447,7 @@ func TestFailedConversionKeepsTheStockVoice(t *testing.T) {
 	job := sentence(t, opened, voiceOwn, 1)
 	job.own = &reference{wav: []byte("RIFF"), text: "hallo", stock: voiceFemale}
 
-	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), "hallo", nil)
+	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: "hallo"}, nil)
 
 	if got := engines.seen(); !slices.Equal(got, []bool{true}) {
 		t.Fatalf("voice calls %v, want only the one whose conversion failed", got)

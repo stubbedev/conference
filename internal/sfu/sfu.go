@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/ice/v4"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -66,6 +68,8 @@ const (
 const (
 	taskQueueDepth = 64
 
+	maxAnswerRefusals = 3
+
 	// Minimum spacing between keyframe requests forwarded for one
 	// viewer, so a PLI burst cannot thrash the publisher's encoder.
 	keyframeRequestInterval = 200 * time.Millisecond
@@ -96,8 +100,11 @@ const (
 // Sentinel errors surfaced to signaling clients and the API layer.
 var (
 	ErrRoomFull   = errors.New("sfu: room full")
+	errRoomClosed = errors.New("sfu: room closed")
 	ErrBadRequest = errors.New("sfu: bad request")
 	ErrForbidden  = errors.New("sfu: moderator access required")
+
+	errAnswersRefused = errors.New("sfu: every answer was refused")
 
 	// ErrRecordingActive rejects a second recorder while one is announced.
 	ErrRecordingActive = errors.New("sfu: the call is already being recorded")
@@ -209,14 +216,16 @@ type Message struct {
 	Target string `json:"target"`
 	Action string `json:"action"`
 
-	// error
+	// error (PC, when set, names the connection whose negotiation the
+	// error ended)
 	Code string `json:"code"`
 	Text string `json:"text"`
 }
 
 // Hub holds all live rooms.
 type Hub struct {
-	cfg HubConfig
+	cfg       HubConfig
+	rembTicks func() rembTicks
 
 	mu    sync.Mutex
 	rooms map[string]*Room
@@ -240,33 +249,21 @@ type HubConfig struct {
 
 // NewHub creates an empty hub.
 func NewHub(cfg HubConfig) *Hub {
-	return &Hub{cfg: cfg, rooms: map[string]*Room{}, mu: sync.Mutex{}}
+	return &Hub{cfg: cfg, rembTicks: wallRembTicks, rooms: map[string]*Room{}, mu: sync.Mutex{}}
 }
 
 // JoinRoom joins the live room, creating it if necessary.
 func (h *Hub) JoinRoom(req JoinRequest, send func(Message)) (*Member, error) {
-	h.mu.Lock()
+	room := h.liveRoom(req)
 
-	room := h.rooms[req.Slug]
-
-	if room == nil {
-		limit := req.MaxMembers
-		if limit <= 0 {
-			limit = h.cfg.MaxMembers
-		}
-
-		room = &Room{
-			slug: req.Slug, name: req.RoomName,
-			limit: limit, cfg: &h.cfg,
-			members: map[string]*Member{}, hub: h,
-			mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil,
-		}
-		h.rooms[req.Slug] = room
+	member, err := room.join(req, send)
+	if !errors.Is(err, errRoomClosed) {
+		return member, err
 	}
 
-	h.mu.Unlock()
+	h.drop(room)
 
-	return room.join(req, send)
+	return h.liveRoom(req).join(req, send)
 }
 
 // MemberLive reports whether id is a member currently in a call.
@@ -311,7 +308,7 @@ func (h *Hub) CloseRoom(slug string) bool {
 		return false
 	}
 
-	for _, member := range room.snapshot() {
+	for _, member := range room.shut() {
 		member.send(Message{Type: msgError, Code: "room-closed", Text: "This room was closed by the operator."})
 
 		member.Leave()
@@ -330,16 +327,43 @@ func (h *Hub) CloseAll() {
 	h.mu.Unlock()
 
 	for _, room := range rooms {
-		for _, member := range room.snapshot() {
+		for _, member := range room.shut() {
 			member.Leave()
 		}
 	}
 }
 
+func (h *Hub) liveRoom(req JoinRequest) *Room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if room := h.rooms[req.Slug]; room != nil {
+		return room
+	}
+
+	limit := req.MaxMembers
+	if limit <= 0 {
+		limit = h.cfg.MaxMembers
+	}
+
+	room := &Room{
+		slug: req.Slug, name: req.RoomName,
+		limit: limit, cfg: &h.cfg,
+		members: map[string]*Member{}, hub: h,
+		mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
+	}
+	h.rooms[req.Slug] = room
+
+	return room
+}
+
 func (h *Hub) drop(room *Room) {
 	h.mu.Lock()
-	delete(h.rooms, room.slug)
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+
+	if h.rooms[room.slug] == room {
+		delete(h.rooms, room.slug)
+	}
 }
 
 // Room is a live conference. It exists only while members are present.
@@ -357,11 +381,21 @@ type Room struct {
 	translatingBy string
 
 	rembStop chan struct{}
+	closed   bool
 }
 
 func (r *Room) snapshot() []*Member {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	return slices.Collect(maps.Values(r.members))
+}
+
+func (r *Room) shut() []*Member {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.closed = true
 
 	return slices.Collect(maps.Values(r.members))
 }
@@ -390,7 +424,8 @@ func newMember(room *Room, short uint32, req JoinRequest, send func(Message)) *M
 		downs:  map[string]*DownPeer{},
 		state:  State{Mic: false, Cam: false, Sharing: false},
 
-		layerPrefs: map[layeredStream]int{},
+		layerPrefs:     map[layeredStream]int{},
+		answerRefusals: map[string]int{},
 	}
 }
 
@@ -416,9 +451,29 @@ func (r *Room) takeResumable(token string) *Member {
 type admission struct {
 	member        *Member
 	stale         *Member
-	others        []MemberInfo
+	peers         []*Member
 	translatingBy string
-	startedEmpty  bool
+	rembStop      <-chan struct{}
+}
+
+type departure struct {
+	member       *Member
+	remaining    []*Member
+	recorderLeft bool
+	rembStop     chan struct{}
+	emptied      bool
+}
+
+// handOverRoles gives the member that replaces stale the recording and
+// translating roles stale held.
+func (r *Room) handOverRoles(stale, member *Member) {
+	if r.recorder == stale.ID {
+		r.recorder = member.ID
+	}
+
+	if r.translatingBy == stale.ID {
+		r.translatingBy = member.ID
+	}
 }
 
 // admit adds a new member, replacing the stale member that holds the
@@ -427,6 +482,10 @@ type admission struct {
 func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.closed {
+		return admission{}, errRoomClosed
+	}
 
 	stale := r.takeResumable(req.Resume)
 
@@ -442,20 +501,24 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 
 	member := newMember(r, r.nextShort, req, send)
 
-	if stale != nil && r.recorder == stale.ID {
-		r.recorder = member.ID
+	if stale != nil {
+		r.handOverRoles(stale, member)
 	}
 
-	if stale != nil && r.translatingBy == stale.ID {
-		r.translatingBy = member.ID
-	}
+	peers := slices.Collect(maps.Values(r.members))
 
-	others := make([]MemberInfo, 0, len(r.members))
-	for _, other := range r.members {
-		others = append(others, other.Info())
+	others := make([]MemberInfo, 0, len(peers))
+	for _, peer := range peers {
+		others = append(others, peer.Info())
 	}
 
 	r.members[member.ID] = member
+
+	var rembStop chan struct{}
+	if r.rembStop == nil {
+		rembStop = make(chan struct{})
+		r.rembStop = rembStop
+	}
 
 	self := member.Info()
 
@@ -465,8 +528,8 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 	})
 
 	return admission{
-		member: member, stale: stale, others: others,
-		translatingBy: r.translatingBy, startedEmpty: len(r.members) == 1,
+		member: member, stale: stale, peers: peers,
+		translatingBy: r.translatingBy, rembStop: rembStop,
 	}, nil
 }
 
@@ -495,16 +558,17 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 	}
 
 	if adm.stale != nil {
+		r.depart(departure{member: adm.stale, remaining: adm.peers, recorderLeft: false, rembStop: nil, emptied: false})
 		adm.stale.Leave()
 	}
 
-	if adm.startedEmpty {
-		r.startRembTicker()
+	if adm.rembStop != nil {
+		r.startRembTicker(adm.rembStop)
 	}
 
 	// Subscribe to every existing publisher.
-	for _, other := range adm.others {
-		sourceID := other.ID
+	for _, peer := range adm.peers {
+		sourceID := peer.ID
 
 		member.enqueue(func() { member.ensureDownPeer(sourceID) })
 	}
@@ -513,43 +577,60 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 }
 
 func (r *Room) removeMember(member *Member) {
-	r.mu.Lock()
-	delete(r.members, member.ID)
-	remaining := slices.Collect(maps.Values(r.members))
-	empty := len(r.members) == 0
-	recorderLeft := r.recorder == member.ID
+	left, removed := r.remove(member)
+	if removed {
+		r.depart(left)
+	}
+}
 
-	if recorderLeft {
+func (r *Room) remove(member *Member) (departure, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.members[member.ID] != member {
+		return departure{member: nil, remaining: nil, recorderLeft: false, rembStop: nil, emptied: false}, false
+	}
+
+	delete(r.members, member.ID)
+
+	left := departure{
+		member: member, remaining: slices.Collect(maps.Values(r.members)),
+		recorderLeft: r.recorder == member.ID, rembStop: nil, emptied: len(r.members) == 0,
+	}
+
+	if left.recorderLeft {
 		r.recorder = ""
 	}
 
-	r.mu.Unlock()
-
-	if !empty {
-		// Peers must close their downstream connection toward the
-		// departing member and stop forwarding tracks to it.
-		left := member.ID
-
-		for _, peer := range remaining {
-			peer.enqueue(func() { peer.onPeerLeft(left) })
-		}
+	if left.emptied {
+		left.rembStop = r.rembStop
+		r.rembStop = nil
+		r.closed = true
 	}
 
-	if empty {
-		if r.rembStop != nil {
-			close(r.rembStop)
+	return left, true
+}
 
-			r.rembStop = nil
-		}
+func (r *Room) depart(left departure) {
+	leftID := left.member.ID
 
+	for _, peer := range left.remaining {
+		peer.enqueue(func() { peer.onPeerLeft(leftID) })
+	}
+
+	if left.rembStop != nil {
+		close(left.rembStop)
+	}
+
+	if left.emptied {
 		r.hub.drop(r)
 	}
 
-	if recorderLeft {
-		r.broadcast(Message{Type: msgRecording, From: member.ID, On: false})
+	if left.recorderLeft {
+		r.broadcast(Message{Type: msgRecording, From: leftID, On: false})
 	}
 
-	r.broadcast(Message{Type: msgMemberLeft, ID: member.ID})
+	r.broadcast(Message{Type: msgMemberLeft, ID: leftID})
 }
 
 // claimRecording makes id the room's single announced recorder and
@@ -605,39 +686,40 @@ func (r *Room) broadcastExcept(exceptID string, msg Message) {
 // feeds each the bandwidth it may use via REMB, and repeats the REMB in
 // between on the connections whose estimate it is, which a network route
 // change resets until the next REMB arrives.
-func (r *Room) startRembTicker() {
-	r.mu.Lock()
-
-	if r.rembStop != nil {
-		r.mu.Unlock()
-
-		return
-	}
-
-	stop := make(chan struct{})
-	r.rembStop = stop
-
-	r.mu.Unlock()
+func (r *Room) startRembTicker(stop <-chan struct{}) {
+	ticks := r.hub.rembTicks()
 
 	go func() {
-		measure := time.NewTicker(rembInterval)
-		defer measure.Stop()
-
-		repeat := time.NewTicker(rembRepeatInterval)
-		defer repeat.Stop()
+		defer ticks.stop()
 
 		for {
 			select {
 			case <-stop:
 				return
-			case <-measure.C:
+			case <-ticks.measure:
 				r.sendRemb(time.Now())
 				r.adaptLayers()
-			case <-repeat.C:
+			case <-ticks.repeat:
 				r.repeatRemb()
 			}
 		}
 	}()
+}
+
+type rembTicks struct {
+	measure <-chan time.Time
+	repeat  <-chan time.Time
+	stop    func()
+}
+
+func wallRembTicks() rembTicks {
+	measure := time.NewTicker(rembInterval)
+	repeat := time.NewTicker(rembRepeatInterval)
+
+	return rembTicks{measure: measure.C, repeat: repeat.C, stop: func() {
+		measure.Stop()
+		repeat.Stop()
+	}}
 }
 
 func (r *Room) sendRemb(now time.Time) {
@@ -762,15 +844,15 @@ func (r *Room) requestLayerKeyframes(source *Member, track *UpTrack, layers []in
 	source.requestPLI(track.key.up, track.layerSSRCs(layers))
 }
 
-// requestTrackKeyframe asks a publisher for a keyframe on every layer of
-// one track, the one a viewer lost packets of.
-func (r *Room) requestTrackKeyframe(sourceID string, track *UpTrack) {
+// requestViewerKeyframe asks a publisher for a keyframe on the layer of
+// one track a viewer lost packets of.
+func (r *Room) requestViewerKeyframe(sourceID string, track *UpTrack, layer int) {
 	source := r.member(sourceID)
 	if source == nil {
 		return
 	}
 
-	source.requestPLI(track.key.up, track.layerSSRCs(nil))
+	r.requestLayerKeyframes(source, track, []int{layer})
 }
 
 // notifyTracksAdded tells every other member to subscribe to any new
@@ -845,6 +927,8 @@ type Member struct {
 	// layerPrefs maps a source's simulcast streams to the highest layer
 	// this member's layout can use; guarded by mu.
 	layerPrefs map[layeredStream]int
+
+	answerRefusals map[string]int
 }
 
 // layeredStream names one simulcast stream of a source: its camera or
@@ -979,9 +1063,18 @@ func (m *Member) enqueue(task func()) {
 	}
 }
 
-func (m *Member) fail(code string, err error) {
+func (m *Member) logError(code string, err error) {
 	log.Printf("room %s member %s: %s: %v", m.room.slug, m.ID, code, err)
+}
+
+func (m *Member) fail(code string, err error) {
+	m.logError(code, err)
 	m.send(Message{Type: msgError, Code: code, Text: err.Error()})
+}
+
+func (m *Member) failNegotiation(pcID string, code string, err error) {
+	log.Printf("room %s member %s: %s on %s: %v", m.room.slug, m.ID, code, pcID, err)
+	m.send(Message{Type: msgError, PC: pcID, Code: code, Text: err.Error()})
 }
 
 func (m *Member) apply(msg Message) { //nolint:cyclop // one flat case per signaling message type.
@@ -1175,13 +1268,13 @@ func (m *Member) handleUpOffer(msg Message) {
 
 	for _, info := range msg.Tracks {
 		if !info.Kind.known() {
-			m.fail("bad-offer", fmt.Errorf("%w: a track of unknown kind %q offered on %s", ErrBadRequest, info.Kind, which))
+			m.failNegotiation(which.PCID(), "bad-offer", fmt.Errorf("%w: a track of unknown kind %q offered on %s", ErrBadRequest, info.Kind, which))
 
 			return
 		}
 
 		if !which.carries(info.Kind) {
-			m.fail("bad-offer", fmt.Errorf("%w: a %q track offered on %s", ErrBadRequest, info.Kind, which))
+			m.failNegotiation(which.PCID(), "bad-offer", fmt.Errorf("%w: a %q track offered on %s", ErrBadRequest, info.Kind, which))
 
 			return
 		}
@@ -1226,7 +1319,11 @@ func (m *Member) closeUpstream(which Upstream) {
 		keys = append(keys, track.key)
 	}
 
-	upPeer.close()
+	err := upPeer.close("after its publisher closed it")
+	if err != nil {
+		m.fail(codePCClose, err)
+	}
+
 	m.room.notifyTracksRemoved(m.ID, keys)
 }
 
@@ -1239,7 +1336,7 @@ func (m *Member) ensureUpPeer(which Upstream) *UpPeer {
 
 	connection, err := m.room.cfg.Engine.NewUpstreamPeerConnection(which)
 	if err != nil {
-		m.fail("pc-create", err)
+		m.failNegotiation(which.PCID(), "pc-create", err)
 
 		return nil
 	}
@@ -1293,7 +1390,7 @@ func (m *Member) answerUp(upPeer *UpPeer, msg Message) {
 
 	err := upPeer.pc.SetRemoteDescription(offer)
 	if err != nil {
-		m.fail("srd", err)
+		m.failNegotiation(upPeer.which.PCID(), "srd", err)
 
 		return
 	}
@@ -1307,14 +1404,14 @@ func (m *Member) answerUp(upPeer *UpPeer, msg Message) {
 
 	answer, err := upPeer.pc.CreateAnswer(nil)
 	if err != nil {
-		m.fail("answer", err)
+		m.failNegotiation(upPeer.which.PCID(), "answer", err)
 
 		return
 	}
 
 	err = upPeer.pc.SetLocalDescription(answer)
 	if err != nil {
-		m.fail("sld", err)
+		m.failNegotiation(upPeer.which.PCID(), "sld", err)
 
 		return
 	}
@@ -1381,7 +1478,7 @@ func (m *Member) handleICE(msg Message) {
 // forwarded, and renegotiates once.
 func (m *Member) ensureDownPeer(sourceID string) {
 	source := m.room.member(sourceID)
-	if source == nil {
+	if source == nil || m.abandoned(sourceID) {
 		return
 	}
 
@@ -1453,6 +1550,43 @@ func (m *Member) ensureDownConnection(sourceID string) *DownPeer {
 	return down
 }
 
+func (m *Member) replaceDownPeer(down *DownPeer) {
+	m.discardDownPeer(down)
+	m.ensureDownPeer(down.sourceID)
+}
+
+func (m *Member) closeDownPeer(down *DownPeer, purpose string) {
+	delete(m.downs, down.sourceID)
+
+	err := closePeerConnection(down.pc, down.pcID(), purpose)
+	if err != nil {
+		m.fail(codePCClose, err)
+	}
+}
+
+const codePCClose = "pc-close"
+
+func closePeerConnection(pc io.Closer, pcID, purpose string) error {
+	err := pc.Close()
+	if err != nil {
+		return fmt.Errorf("sfu: close %s %s: %w", pcID, purpose, err)
+	}
+
+	return nil
+}
+
+func (m *Member) discardDownPeer(down *DownPeer) {
+	m.closeDownPeer(down, "to discard it")
+
+	if source := m.room.member(down.sourceID); source != nil {
+		for _, up := range source.upstreamPeers() {
+			up.dropViewer(m.ID)
+		}
+	}
+
+	m.send(Message{Type: msgClose, PC: down.pcID()})
+}
+
 // removeDownTracks stops forwarding upstream tracks of sourceID to this
 // member and renegotiates once.
 func (m *Member) removeDownTracks(sourceID string, keys []trackKey) {
@@ -1483,10 +1617,10 @@ func (m *Member) removeDownTracks(sourceID string, keys []trackKey) {
 
 // onPeerLeft runs on every remaining member when a peer disconnects.
 func (m *Member) onPeerLeft(leftID string) {
-	if down := m.downs[leftID]; down != nil {
-		delete(m.downs, leftID)
+	delete(m.answerRefusals, leftID)
 
-		_ = down.pc.Close()
+	if down := m.downs[leftID]; down != nil {
+		m.closeDownPeer(down, "after its source left")
 	}
 
 	for _, up := range m.upstreamPeers() {
@@ -1495,15 +1629,24 @@ func (m *Member) onPeerLeft(leftID string) {
 }
 
 func (m *Member) teardown() {
+	const purpose = "as its member left"
+
 	for which := range upstreamCount {
 		if up := m.upstream(which); up != nil {
-			up.close()
+			err := up.close(purpose)
+			if err != nil {
+				m.logError(codePCClose, err)
+			}
+
 			m.setUpstream(which, nil)
 		}
 	}
 
 	for id, down := range m.downs {
-		_ = down.pc.Close()
+		err := closePeerConnection(down.pc, down.pcID(), purpose)
+		if err != nil {
+			m.logError(codePCClose, err)
+		}
 
 		delete(m.downs, id)
 	}
@@ -1524,9 +1667,13 @@ func newICEStash() iceStash {
 }
 
 // add applies the candidate right away, or stages it for flush.
-func (s *iceStash) add(pc *webrtc.PeerConnection, candidate webrtc.ICECandidateInit) error {
-	if pc.RemoteDescription() != nil {
-		err := pc.AddICECandidate(candidate)
+func (s *iceStash) add(peer *webrtc.PeerConnection, candidate webrtc.ICECandidateInit) error {
+	if outsideRTPComponent(candidate) {
+		return nil
+	}
+
+	if peer.RemoteDescription() != nil {
+		err := peer.AddICECandidate(candidate)
 		if err != nil {
 			return fmt.Errorf("sfu: apply ice candidate: %w", err)
 		}
@@ -1539,12 +1686,18 @@ func (s *iceStash) add(pc *webrtc.PeerConnection, candidate webrtc.ICECandidateI
 	return nil
 }
 
+func outsideRTPComponent(candidate webrtc.ICECandidateInit) bool {
+	parsed, err := ice.UnmarshalCandidate(strings.TrimPrefix(candidate.Candidate, "candidate:"))
+
+	return err == nil && parsed.Component() != ice.ComponentRTP
+}
+
 // flush applies everything staged so far and empties the stash.
-func (s *iceStash) flush(pc *webrtc.PeerConnection) error {
+func (s *iceStash) flush(peer *webrtc.PeerConnection) error {
 	var err error
 
 	for _, candidate := range s.pending {
-		err = errors.Join(err, pc.AddICECandidate(candidate))
+		err = errors.Join(err, peer.AddICECandidate(candidate))
 	}
 
 	s.pending = map[string]webrtc.ICECandidateInit{}
@@ -1613,25 +1766,36 @@ type UpTrack struct {
 
 // upLayer is one encoding of an upstream track.
 type upLayer struct {
-	remote     *webrtc.TrackRemote
-	lastPacket atomic.Int64 // unix nanoseconds
-	arrived    arrivals
+	remote    *webrtc.TrackRemote
+	lastMedia atomic.Int64 // unix nanoseconds, 0 before the first media packet
+	arrived   arrivals
 
 	// sampled is arrived as the REMB ticker last read it.
 	sampled receiveTotals
 }
 
-// newUpLayer starts an encoding whose last packet arrived at lastPacket.
-func newUpLayer(remote *webrtc.TrackRemote, lastPacket time.Time) *upLayer {
-	layer := &upLayer{
-		remote:     remote,
-		lastPacket: atomic.Int64{},
-		arrived:    arrivals{bytes: atomic.Uint64{}, expected: atomic.Uint64{}, received: atomic.Uint64{}},
-		sampled:    receiveTotals{bytes: 0, expected: 0, received: 0},
+// newUpLayer starts an encoding that has carried no media yet.
+func newUpLayer(remote *webrtc.TrackRemote) *upLayer {
+	return &upLayer{
+		remote:    remote,
+		lastMedia: atomic.Int64{},
+		arrived:   arrivals{bytes: atomic.Uint64{}, expected: atomic.Uint64{}, received: atomic.Uint64{}},
+		sampled:   receiveTotals{bytes: 0, expected: 0, received: 0},
 	}
-	layer.lastPacket.Store(lastPacket.UnixNano())
+}
 
-	return layer
+func (l *upLayer) carried(now time.Time) bool {
+	return l.lastMedia.Swap(now.UnixNano()) == 0
+}
+
+func (l *upLayer) flowing(now time.Time, idleAfter time.Duration) bool {
+	last := l.lastMedia.Load()
+
+	return last != 0 && now.UnixNano()-last < int64(idleAfter)
+}
+
+func carriesMedia(packet *rtp.Packet, rtx bool) bool {
+	return !rtx && len(packet.Payload) > 0
 }
 
 // upViewer is one viewer of one forwarded track: the downlink rate
@@ -1717,8 +1881,8 @@ func (ut *UpTrack) isVideo() bool {
 // addLayer stores a newly arrived encoding and starts forwarding it;
 // it reports false when the layer is already known.
 func (ut *UpTrack) addLayer(index int, remote *webrtc.TrackRemote) bool {
-	layer := newUpLayer(remote, time.Now())
-	if !ut.installLayer(index, layer, time.Now()) {
+	layer := newUpLayer(remote)
+	if !ut.installLayer(index, layer) {
 		return false
 	}
 
@@ -1727,27 +1891,16 @@ func (ut *UpTrack) addLayer(index int, remote *webrtc.TrackRemote) bool {
 	return true
 }
 
-// installLayer adds a layer that has just arrived and moves the viewers
-// that want it onto it before its first packet is forwarded: that packet
-// opens the layer with a keyframe, which a viewer only aimed at the layer
-// at the next adaptation tick would miss, and a share that then sits still
-// sends no other until the screen moves.
-func (ut *UpTrack) installLayer(index int, layer *upLayer, now time.Time) bool {
+// installLayer adds a layer that has just arrived.
+func (ut *UpTrack) installLayer(index int, layer *upLayer) bool {
 	ut.mu.Lock()
+	defer ut.mu.Unlock()
 
 	if ut.layers[index] != nil {
-		ut.mu.Unlock()
-
 		return false
 	}
 
 	ut.layers[index] = layer
-
-	ut.mu.Unlock()
-
-	if ut.simulcast {
-		ut.retarget(now, false)
-	}
 
 	return true
 }
@@ -1772,9 +1925,9 @@ func (ut *UpTrack) forwardLayer(index int, layer *upLayer) {
 		}
 
 		now := time.Now()
-		layer.lastPacket.Store(now.UnixNano())
+		rtx := attributes.Get(webrtc.AttributeRtxPayloadType) != nil
 
-		if attributes.Get(webrtc.AttributeRtxPayloadType) == nil {
+		if !rtx {
 			count = count.observe(packet.SequenceNumber)
 		}
 
@@ -1787,22 +1940,35 @@ func (ut *UpTrack) forwardLayer(index int, layer *upLayer) {
 				ut.key, layer.remote.RID(), ut.kind, packet.SSRC, packet.PayloadType)
 		}
 
-		desc := emptyDescriptor()
-		if ut.parse != nil {
-			desc, _ = ut.parse(packet.Payload)
-		}
+		ut.relay(index, layer, packet, rtx, now)
+	}
+}
 
-		ut.mu.RLock()
+// relay forwards one packet of a layer to the viewers. The layer's first
+// media packet moves the viewers that want the layer onto it before it is
+// forwarded: that packet opens the layer with a keyframe, which a viewer
+// only aimed at the layer at the next adaptation tick would miss, and a
+// share that then sits still sends no other until the screen moves.
+func (ut *UpTrack) relay(index int, layer *upLayer, packet *rtp.Packet, rtx bool, now time.Time) {
+	if carriesMedia(packet, rtx) && layer.carried(now) && ut.simulcast {
+		ut.retarget(now, false)
+	}
 
-		viewers := slices.Collect(maps.Values(ut.viewers))
+	desc := emptyDescriptor()
+	if ut.parse != nil {
+		desc, _ = ut.parse(packet.Payload)
+	}
 
-		ut.mu.RUnlock()
+	ut.mu.RLock()
 
-		for _, viewer := range viewers {
-			writeErr := viewer.forward(index, packet, desc, ut.extURIs, now)
-			if writeErr != nil {
-				log.Printf("forward: %v", writeErr)
-			}
+	viewers := slices.Collect(maps.Values(ut.viewers))
+
+	ut.mu.RUnlock()
+
+	for _, viewer := range viewers {
+		err := viewer.forward(index, packet, desc, ut.extURIs, now)
+		if err != nil {
+			log.Printf("forward: %v", err)
 		}
 	}
 }
@@ -1847,7 +2013,7 @@ func (ut *UpTrack) activeLayers(now time.Time) [layerCount]bool {
 	var active [layerCount]bool
 
 	for index, layer := range ut.layers {
-		active[index] = layer != nil && now.UnixNano()-layer.lastPacket.Load() < int64(ut.layerIdleAfter())
+		active[index] = layer != nil && layer.flowing(now, ut.layerIdleAfter())
 	}
 
 	return active
@@ -2035,20 +2201,26 @@ func (ut *UpTrack) updateViewerReport(viewerID string, report rtcp.ReceptionRepo
 	viewer.mu.Unlock()
 }
 
-// needsKeyframe reports whether a viewer's keyframe request is one the
-// publisher must answer, rather than its decoder timing out on a still
-// stream.
-func (ut *UpTrack) needsKeyframe(viewerID string, now time.Time) bool {
+// keyframeLayer is the layer a viewer's keyframe request is for: the one
+// it is switching to or else the one it is forwarded, -1 when it has
+// none. idle reports that the request is its decoder timing out on a
+// still stream rather than one the publisher must answer.
+func (ut *UpTrack) keyframeLayer(viewerID string, now time.Time) (int, bool) {
 	viewer := ut.viewer(viewerID)
 
 	if viewer == nil {
-		return false
+		return -1, false
 	}
 
 	viewer.mu.Lock()
 	defer viewer.mu.Unlock()
 
-	return !idleKeyframeRequest(viewer.mung, viewer.received, now)
+	layer := viewer.target
+	if layer < 0 {
+		layer = viewer.current
+	}
+
+	return layer, idleKeyframeRequest(viewer.mung, viewer.received, now)
 }
 
 func (ut *UpTrack) dropViewer(viewerID string) {
@@ -2318,12 +2490,12 @@ func (up *UpPeer) dropViewer(viewerID string) {
 	}
 }
 
-func (up *UpPeer) close() {
+func (up *UpPeer) close(purpose string) error {
 	for _, track := range up.trackSnapshot() {
 		track.close()
 	}
 
-	_ = up.pc.Close()
+	return closePeerConnection(up.pc, up.which.PCID(), purpose)
 }
 
 // downSend pairs a forwarded local track with its logical kind.
@@ -2340,13 +2512,12 @@ type DownPeer struct {
 	sends    map[trackKey]*downSend
 	ice      iceStash
 
-	// offerPending is true while an offer is out awaiting the viewer's
-	// answer; offerDirty records that tracks changed in the meantime.
-	// WebRTC forbids a second SetLocalDescription(offer) before the
-	// pending one is answered, and dropping the later offer would strand
-	// the new tracks forever, so renegotiation is deferred to applyAnswer.
-	offerPending bool
-	offerDirty   bool
+	// offerDirty records that tracks changed while an offer was out
+	// awaiting the viewer's answer. pion forbids a second
+	// SetLocalDescription(offer) before the pending one is answered, and
+	// dropping the later offer would strand the new tracks forever, so
+	// renegotiation is deferred to applyAnswer.
+	offerDirty bool
 
 	// transport is the connection's one media transport, known from its
 	// first sender on.
@@ -2365,15 +2536,14 @@ type DownPeer struct {
 
 func newDownPeer(sourceID string, connection *webrtc.PeerConnection) *DownPeer {
 	return &DownPeer{
-		sourceID:     sourceID,
-		pc:           connection,
-		sends:        map[trackKey]*downSend{},
-		ice:          newICEStash(),
-		offerPending: false,
-		offerDirty:   false,
-		transport:    nil,
-		offeredIdle:  nil,
-		idle:         nil,
+		sourceID:    sourceID,
+		pc:          connection,
+		sends:       map[trackKey]*downSend{},
+		ice:         newICEStash(),
+		offerDirty:  false,
+		transport:   nil,
+		offeredIdle: nil,
+		idle:        nil,
 	}
 }
 
@@ -2510,15 +2680,20 @@ func (dp *DownPeer) relayFeedback(relay *feedbackRelay, packet rtcp.Packet, view
 			return
 		}
 
-		if !track.needsKeyframe(viewer.ID, now) {
+		layer, idle := track.keyframeLayer(viewer.ID, now)
+		if idle {
 			log.Printf("sfu: viewer %.6s timed out on still track=%s, keyframe request not relayed", viewer.ID, track.key)
 
 			return
 		}
 
+		if layer < 0 {
+			return
+		}
+
 		relay.keyframe = now
 
-		viewer.room.requestTrackKeyframe(dp.sourceID, track)
+		viewer.room.requestViewerKeyframe(dp.sourceID, track, layer)
 	case *rtcp.ReceiverEstimatedMaximumBitrate:
 		track.setViewerREMB(viewer.ID, float64(feedback.Bitrate))
 	case *rtcp.ReceiverReport:
@@ -2588,7 +2763,7 @@ func sdpFingerprint(sdp string) string {
 
 // negotiate sends a fresh offer describing everything currently in sends.
 func (dp *DownPeer) negotiate(viewer *Member) {
-	if dp.offerPending {
+	if dp.offerOut() {
 		dp.offerDirty = true
 
 		return
@@ -2596,14 +2771,14 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 
 	offer, err := dp.pc.CreateOffer(nil)
 	if err != nil {
-		viewer.fail("offer", err)
+		dp.offerFailed("offer", err, viewer)
 
 		return
 	}
 
 	err = dp.pc.SetLocalDescription(offer)
 	if err != nil {
-		viewer.fail("sld", err)
+		dp.offerFailed("sld", err, viewer)
 
 		return
 	}
@@ -2623,7 +2798,6 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 		}
 	}
 
-	dp.offerPending = true
 	dp.offeredIdle = dp.idleSections()
 
 	sdp := dp.pc.LocalDescription().SDP
@@ -2633,12 +2807,26 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 	viewer.send(Message{Type: msgOffer, PC: dp.pcID(), SDP: sdp, Tracks: tracks})
 }
 
+func (dp *DownPeer) offerFailed(code string, err error, viewer *Member) {
+	viewer.failNegotiation(dp.pcID(), code, err)
+
+	if dp.pc.CurrentRemoteDescription() == nil {
+		viewer.discardDownPeer(dp)
+
+		return
+	}
+
+	viewer.replaceDownPeer(dp)
+}
+
 func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}
+	first := dp.pc.CurrentRemoteDescription() == nil
 
 	err := dp.pc.SetRemoteDescription(answer)
 	if err != nil {
-		viewer.fail("srd", err)
+		viewer.failNegotiation(dp.pcID(), "srd", err)
+		dp.answerRefused(first, viewer)
 
 		return
 	}
@@ -2648,16 +2836,48 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 		viewer.fail("ice-down", flushErr)
 	}
 
-	dp.offerPending = false
-
 	// A section the answered offer left idle may have been given a track
 	// since, if it was idle before that offer too.
 	dp.idle = slices.DeleteFunc(dp.offeredIdle, func(transceiver *webrtc.RTPTransceiver) bool {
 		return !carriesNothing(transceiver)
 	})
+
+	delete(viewer.answerRefusals, dp.sourceID)
+	dp.settleOffer(viewer)
+}
+
+func (dp *DownPeer) answerRefused(first bool, viewer *Member) {
+	viewer.answerRefusals[dp.sourceID]++
+
+	if viewer.abandoned(dp.sourceID) {
+		viewer.discardDownPeer(dp)
+		viewer.failNegotiation(dp.pcID(), "negotiation-abandoned",
+			fmt.Errorf("%w %d times in a row on %s; it is no longer offered", errAnswersRefused, maxAnswerRefusals, dp.pcID()))
+
+		return
+	}
+
+	if first || dp.offerOut() {
+		viewer.replaceDownPeer(dp)
+
+		return
+	}
+
+	dp.offerDirty = true
+	dp.settleOffer(viewer)
+}
+
+func (m *Member) abandoned(sourceID string) bool {
+	return m.answerRefusals[sourceID] >= maxAnswerRefusals
+}
+
+func (dp *DownPeer) offerOut() bool {
+	return dp.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer
+}
+
+func (dp *DownPeer) settleOffer(viewer *Member) {
 	dp.offeredIdle = nil
 
-	// Tracks added while the previous offer was in flight renegotiate now.
 	if dp.offerDirty {
 		dp.offerDirty = false
 		dp.negotiate(viewer)

@@ -24,6 +24,7 @@ import {
 import { usePersistentState } from '@/hooks/persistent'
 import { startBlur, type BlurPipeline } from '@/lib/blur'
 import { blurFailureMessage } from '@/lib/blur-failure'
+import type { BlurState } from '@/lib/blur-state'
 import { DeviceQueue } from '@/lib/device-queue'
 import { describeTrackOpenError } from '@/lib/media-errors'
 import type { RoomClient } from '@/lib/sfu'
@@ -98,6 +99,7 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
   const localStreamRef = useRef<MediaStream | null>(null)
   const micPipelineRef = useRef<MicPipeline | null>(null)
   const blurPipelineRef = useRef<BlurPipeline | null>(null)
+  const [blurPipelineState, setBlurPipelineState] = useState<BlurState>('off')
   const blurIntentRef = useRef(false)
   const rawCamRef = useRef<MediaStreamTrack | null>(null)
   const lossGuardRef = useRef<Partial<Record<TrackKind, MediaStreamTrack>>>({})
@@ -122,16 +124,21 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
     if (raw) raw.enabled = enabled
   }, [])
 
+  const stopBlur = useCallback(() => {
+    blurPipelineRef.current?.stop()
+    blurPipelineRef.current = null
+    setBlurPipelineState('off')
+  }, [])
+
   const releaseAll = useCallback(() => {
     lossGuardRef.current = {}
     micPipelineRef.current?.dispose()
     micPipelineRef.current = null
-    blurPipelineRef.current?.stop()
-    blurPipelineRef.current = null
+    stopBlur()
     replaceRawCam(null)
     stopMediaStream(localStreamRef.current)
     localStreamRef.current = null
-  }, [replaceRawCam])
+  }, [replaceRawCam, stopBlur])
 
   useEffect(() => {
     return () => {
@@ -188,11 +195,10 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
       console.error('blur: starting the background blur', err)
       blurIntentRef.current = false
       updateDevicePrefs({ blur: false })
-      blurPipelineRef.current?.stop()
-      blurPipelineRef.current = null
+      stopBlur()
       toast.error(blurFailureMessage(err))
     },
-    [updateDevicePrefs],
+    [updateDevicePrefs, stopBlur],
   )
 
   const publishCamera = useCallback(
@@ -225,17 +231,29 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
     [blurFailed, publishCamera, queue],
   )
 
+  const startBlurPipeline = useCallback(
+    (raw: MediaStreamTrack): BlurPipeline => {
+      const pipeline = startBlur(raw, {
+        onUnavailable: blurDied,
+        onBlurring: (blurring) => setBlurPipelineState(blurring ? 'on' : 'starting'),
+      })
+      setBlurPipelineState('starting')
+
+      return pipeline
+    },
+    [blurDied],
+  )
+
   const cameraTrackFor = useCallback(
     (raw: MediaStreamTrack, blur: boolean): MediaStreamTrack => {
       if (!blur) {
-        blurPipelineRef.current?.stop()
-        blurPipelineRef.current = null
+        stopBlur()
 
         return raw
       }
 
       try {
-        const pipeline = blurPipelineRef.current ?? startBlur(raw, { onUnavailable: blurDied })
+        const pipeline = blurPipelineRef.current ?? startBlurPipeline(raw)
         blurPipelineRef.current = pipeline
         pipeline.rewire(raw)
 
@@ -246,13 +264,14 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
         return raw
       }
     },
-    [blurFailed, blurDied],
+    [blurFailed, startBlurPipeline, stopBlur],
   )
 
   const onToggleBlur = useCallback(() => {
     const next = !blurIntentRef.current
     blurIntentRef.current = next
     updateDevicePrefs({ blur: next })
+    if (next && rawCamRef.current) setBlurPipelineState('starting')
     void queue.run([], async () => {
       const raw = rawCamRef.current
       if (!raw) return
@@ -343,8 +362,7 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
 
   const dropCamera = useCallback(() => {
     lossGuardRef.current.cam = undefined
-    blurPipelineRef.current?.stop()
-    blurPipelineRef.current = null
+    stopBlur()
     replaceRawCam(null)
     const stream = localStreamRef.current
     const outbound = stream?.getVideoTracks()[0]
@@ -352,7 +370,7 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
     stream.removeTrack(outbound)
     outbound.stop()
     setLocalStream(new MediaStream(stream.getTracks()))
-  }, [replaceRawCam])
+  }, [replaceRawCam, stopBlur])
 
   const switchDeviceNow = useCallback(
     async (kind: TrackKind, deviceId: string, resolution: CameraResolution | undefined, opts: SwitchOptions) => {
@@ -546,6 +564,8 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
     [updateDevicePrefs],
   )
 
+  const blur: BlurState = devicePrefs.blur ? (blurPipelineState === 'off' ? 'on' : blurPipelineState) : 'off'
+
   return {
     devices,
     refreshDevices,
@@ -566,6 +586,7 @@ export function useLocalMedia(clientRef: RefObject<RoomClient | null>) {
     turnOff,
     toggleMic,
     toggleCam,
+    blur,
     onToggleBlur,
     handleDeviceChange,
     handleResolutionChange,

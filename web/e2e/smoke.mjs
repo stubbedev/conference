@@ -39,6 +39,7 @@ import {
   waitForCall,
 } from './browser.mjs'
 import { buildServer, parseArgs, serverEnv, startServer } from './server.mjs'
+import { blurToggleLabel } from '../src/lib/blur-state.ts'
 import { LAYER_RIDS, SCREEN_LAYER_RIDS } from '../src/lib/encodings.ts'
 import {
   clickButtonByTitle,
@@ -49,9 +50,12 @@ import {
   shareMode,
   shareReceiveCounters,
   shareSendCounters,
+  shareFramesShown,
   shareState,
+  stillStallMs,
   tileByLabel,
   uploads,
+  watchShareFrames,
 } from './share.mjs'
 
 const args = parseArgs(process.argv.slice(2))
@@ -176,6 +180,33 @@ const previewSharpness = `(() => {
   return energy / (canvas.width * canvas.height)
 })()`
 
+const BLUR_LABELS = { off: blurToggleLabel('off'), blurring: blurToggleLabel('on') }
+
+const previewBlurState = `(() => {
+  const toasts = [...document.querySelectorAll('[data-sonner-toast]')].map((toast) => toast.textContent.trim())
+  const control = (label) => document.querySelector(\`button[aria-label="\${label}"]\`)
+  const on = control(${JSON.stringify(BLUR_LABELS.blurring)})
+  if (on) return { state: on.getAttribute('aria-busy') === 'true' ? 'starting' : 'on', toasts }
+  return { state: control(${JSON.stringify(BLUR_LABELS.off)}) ? 'off' : 'missing', toasts }
+})()`
+
+const BLUR_CLICK_CAP_MS = 10000
+const BLUR_START_CAP_MS = 180000
+const PREVIEW_SETTLE_FRAMES = 3
+const PREVIEW_FRAME_CAP_MS = 30000
+
+const settledPreviewSharpness = `new Promise((resolve) => {
+  const video = document.querySelector('video')
+  let frames = 0
+  const next = () => video.requestVideoFrameCallback(() => {
+    frames += 1
+    if (frames >= ${PREVIEW_SETTLE_FRAMES}) resolve(${previewSharpness})
+    else next()
+  })
+  setTimeout(() => resolve(null), ${PREVIEW_FRAME_CAP_MS})
+  next()
+})`
+
 const previewCameraLabel = `(() => {
   const video = document.querySelector('video')
   const track = video && video.srcObject && video.srcObject.getVideoTracks()[0]
@@ -264,6 +295,10 @@ async function checkJoinWithoutMedia(failures, dir, base) {
     await setMedia('granted')
     const published = await waitFor(other, inboundVideoFrames, (frames) => frames > 0, 30000)
     check(failures, label, published.ok, 'granting access mid-call did not publish the camera')
+    // The camera and microphone published mid-call arrive one after the
+    // other; the tile must end up playing both, not just the later one.
+    const tile = await waitFor(other, tileMedia, (media) => media.videoTracks > 0 && media.audioTracks > 0, 15000)
+    check(failures, label, tile.ok, `the tile of a member who got media mid-call does not play both camera and microphone: ${JSON.stringify(tile.value)}`)
   } finally {
     await stopProcess(blocked.proc)
     await stopProcess(other.proc)
@@ -307,11 +342,33 @@ async function checkBackgroundBlur(failures, dir, base) {
 
     const before = await evalJs(browser, previewSharpness)
     const cameraLabel = await evalJs(browser, previewCameraLabel)
-    check(failures, 'blur', await clickButtonByTitle(browser, 'Blur background'), 'no blur button on the prejoin')
+    if (!(await clickButtonByTitle(browser, BLUR_LABELS.off))) {
+      check(failures, 'blur', false, 'no blur button on the prejoin')
+      return
+    }
 
-    const blurred = await waitFor(browser, previewSharpness, (value) => value > 0 && value < before / 2, 20000)
-    console.log(`blur: preview sharpness ${before.toFixed(2)} before, ${blurred.value.toFixed(2)} after`)
-    check(failures, 'blur', blurred.ok, `the camera did not blur (sharpness ${blurred.value.toFixed(2)} against ${before.toFixed(2)})`)
+    const started = await waitFor(browser, previewBlurState, ({ state }) => state === 'starting' || state === 'on', BLUR_CLICK_CAP_MS)
+    if (!started.ok) {
+      check(failures, 'blur', false, `the blur button did not turn blur on: ${JSON.stringify(started.value)}`)
+      return
+    }
+    const startedAt = performance.now()
+    const settled = await waitFor(browser, previewBlurState, ({ state }) => state !== 'starting', BLUR_START_CAP_MS)
+    const startMs = Math.round(performance.now() - startedAt)
+    console.log(`blur: the pipeline settled ${settled.value.state} ${startMs} ms after the click registered`)
+    if (settled.value.state !== 'on') {
+      const outcome = settled.ok ? `turned itself off (the pipeline reported an error: ${settled.value.toasts.join(' | ') || 'no message'})` : `was still starting after ${BLUR_START_CAP_MS} ms`
+      check(failures, 'blur', false, `the blur ${outcome}`)
+      return
+    }
+
+    const after = await evalJs(browser, settledPreviewSharpness)
+    if (after === null) {
+      check(failures, 'blur', false, `the preview presented fewer than ${PREVIEW_SETTLE_FRAMES} frames in ${PREVIEW_FRAME_CAP_MS} ms after the blur started`)
+      return
+    }
+    console.log(`blur: preview sharpness ${before.toFixed(2)} before, ${after.toFixed(2)} after`)
+    check(failures, 'blur', after > 0 && after < before / 2, `the blur is running but did not blur the camera (sharpness ${after.toFixed(2)} against ${before.toFixed(2)})`)
 
     const composited = await evalJs(browser, previewCameraLabel)
     check(failures, 'blur', composited !== cameraLabel, `the preview still carries the raw camera (${composited})`)
@@ -335,13 +392,13 @@ async function checkBackgroundBlur(failures, dir, base) {
     await browser.cdp.send('Page.reload', {}, session)
     const remembered = await waitFor(
       browser,
-      `Boolean(document.querySelector('button[aria-label="Turn off background blur"]'))`,
+      `Boolean(document.querySelector('button[aria-label=${JSON.stringify(BLUR_LABELS.blurring)}]'))`,
       Boolean,
       20000,
     )
     check(failures, 'blur', remembered.ok, 'blur did not survive a reload')
 
-    check(failures, 'blur', await clickButtonByTitle(browser, 'Turn off background blur'), 'no blur-off button after the reload')
+    check(failures, 'blur', await clickButtonByTitle(browser, BLUR_LABELS.blurring), 'no blur-off button after the reload')
     const cleared = await waitFor(browser, previewCameraLabel, (label) => label === cameraLabel, 20000)
     check(failures, 'blur', cleared.ok, `turning blur off did not restore the camera (${cleared.value})`)
   } finally {
@@ -424,7 +481,7 @@ const videoReceived = (findVideo) => `
   for (const pc of window.__pcs.filter((pc) => pc.signalingState !== 'closed')) {
     for (const r of (await pc.getStats()).values()) {
       if (r.type === 'inbound-rtp' && r.kind === 'video' && r.trackIdentifier === trackId) {
-        return { width: video.videoWidth, rendered: video.getVideoPlaybackQuality().totalVideoFrames, received: r.framesReceived || 0, bytes: r.bytesReceived || 0, frameWidth: r.frameWidth || 0, fps: r.framesPerSecond || 0, lost: r.packetsLost || 0, plis: r.pliCount || 0, freezes: r.freezeCount || 0, dropped: r.framesDropped || 0, keyframes: r.keyFramesDecoded || 0 }
+        return { width: video.videoWidth, rendered: video.getVideoPlaybackQuality().totalVideoFrames, received: r.framesReceived || 0, decoded: r.framesDecoded || 0, bytes: r.bytesReceived || 0, frameWidth: r.frameWidth || 0, fps: r.framesPerSecond || 0, lost: r.packetsLost || 0, plis: r.pliCount || 0, freezes: r.freezeCount || 0, dropped: r.framesDropped || 0, keyframes: r.keyFramesDecoded || 0 }
       }
     }
   }
@@ -451,9 +508,9 @@ async function receivedEncoding({ publisher, sent, viewer, received }) {
       return [rid, { frames: layer.encoded - (before?.encoded ?? 0), bytes: layer.bytes - (before?.bytes ?? 0), width: layer.width, limit: layer.limit }]
     }),
   )
-  if (!viewedBefore || !viewedAfter) return { width: 0, fps: 0, received: null, encoding: null, encodings, stats: viewedAfter }
+  if (!viewedBefore || !viewedAfter) return { width: 0, fps: 0, decoded: 0, received: null, encoding: null, encodings, stats: viewedAfter }
   const counts = { frames: viewedAfter.received - viewedBefore.received, bytes: viewedAfter.bytes - viewedBefore.bytes, width: viewedAfter.frameWidth }
-  return { width: viewedAfter.width, fps: (viewedAfter.rendered - viewedBefore.rendered) / (ENCODING_WINDOW_MS / 1000), received: counts, encoding: closestEncoding(counts, encodings), encodings, stats: viewedAfter }
+  return { width: viewedAfter.width, fps: (viewedAfter.rendered - viewedBefore.rendered) / (ENCODING_WINDOW_MS / 1000), decoded: viewedAfter.decoded - viewedBefore.decoded, received: counts, encoding: closestEncoding(counts, encodings), encodings, stats: viewedAfter }
 }
 
 const describeCounts = ({ frames, bytes, width }) => `${frames} frames, ${bytes} bytes, ${width}px`
@@ -592,21 +649,19 @@ const shareLayersSent = `(async () => {
 
 const shareStream = (publisher, viewer) => ({ publisher, sent: shareLayersSent, viewer, received: screenReceived })
 
-function checkFluidRate(failures, where, share) {
-  const limit = share.encodings[FLUID_SHARE_RID]?.limit
-  if (limit !== 'none') {
-    console.log(`screen share ${where}: ${share.fps.toFixed(1)} fps not judged, the publisher's fluid encoding is limited by ${limit}`)
-    return
-  }
-  check(failures, 'screen share', share.fps >= FLUID_SHARE_MIN_FPS, `the share ${where} plays at ${share.fps.toFixed(1)} fps although the publisher encodes the fluid encoding unhindered`)
+function checkFluidKeepsUp(failures, where, share) {
+  const encoded = share.encodings[FLUID_SHARE_RID]?.frames ?? 0
+  console.log(`screen share ${where}: the viewer decoded ${share.decoded} of the ${encoded} fluid frames the presenter encoded in ${ENCODING_WINDOW_MS / 1000} s`)
+  check(failures, 'screen share', encoded > 0, `the presenter encoded no fluid frame while the share was ${where}: ${JSON.stringify(share.encodings)}`)
+  check(failures, 'screen share', share.decoded >= encoded * FLUID_SHARE_MIN_DECODED, `the share ${where} decoded ${share.decoded} of the ${encoded} frames the presenter encoded in the fluid encoding in the same ${ENCODING_WINDOW_MS / 1000} s, under ${FLUID_SHARE_MIN_DECODED * 100}%`)
 }
 
-const FLUID_SHARE_MIN_FPS = 15
+const FLUID_SHARE_MIN_DECODED = 0.8
 
 const STILL_SETTLE_MS = 4000
 const STILL_WINDOW_MS = 10_000
 const STILL_MAX_KEYFRAMES = 1
-const STILL_MAX_FREEZES = 1
+const STILL_MAX_STALL_MS = 1000
 
 // A share goes out as a fluid and a slow encoding, both at full size: a
 // pinned share plays the fluid one, a share shrunk into the strip under a
@@ -614,7 +669,7 @@ const STILL_MAX_FREEZES = 1
 // asks for do not drag the share's layer down with them.
 async function checkScreenShare(failures, publisher, viewer) {
   const publisherConsole = await consoleOf(publisher)
-  await evalJs(publisher, fakeDisplay)
+  await evalJs(publisher, fakeDisplay(publisher.stillScreen))
   check(failures, 'screen share', await clickButtonByTitle(publisher, 'Share your screen'), 'no "Share your screen" button')
 
   const sent = await waitFor(publisher, screenSent, (s) => s && ['l', 'h'].every((rid) => s.layers[rid]?.frames > 0), 20000)
@@ -638,7 +693,7 @@ async function checkScreenShare(failures, publisher, viewer) {
   const share = shareStream(publisher, viewer)
   const fluid = await settledEncoding('screen share', share, [FLUID_SHARE_RID])
   checkEncoding(failures, 'screen share', 'pinned', fluid, [FLUID_SHARE_RID])
-  checkFluidRate(failures, 'pinned', fluid)
+  checkFluidKeepsUp(failures, 'pinned', fluid)
 
   check(failures, 'screen share', await callJs(viewer, clickTilePin, '(you)', 'Pin to main view'), 'no "Pin to main view" button on the viewer\'s own tile')
   const slow = await settledEncoding('screen share', share, [SLOW_SHARE_RID])
@@ -649,18 +704,25 @@ async function checkScreenShare(failures, publisher, viewer) {
   check(failures, 'screen share', await callJs(viewer, clickTilePin, 'screen', 'Pin to main view'), 'no "Pin to main view" button on the share')
   const back = await settledEncoding('screen share', share, [FLUID_SHARE_RID])
   checkEncoding(failures, 'screen share', 'pinned again', back, [FLUID_SHARE_RID])
-  checkFluidRate(failures, 'pinned again', back)
+  checkFluidKeepsUp(failures, 'pinned again', back)
+  await checkSidebarBesidePinned(failures, viewer)
 
   await evalJs(publisher, shareMode('still'))
   await sleep(STILL_SETTLE_MS)
   const stillFrom = await evalJs(viewer, shareReceiveCounters)
+  const watchedFrom = await evalJs(viewer, watchShareFrames)
   await sleep(STILL_WINDOW_MS)
   const stillTo = await evalJs(viewer, shareReceiveCounters)
+  const shown = await evalJs(viewer, shareFramesShown)
   const stillKeyframes = (stillTo?.keyframes ?? 0) - (stillFrom?.keyframes ?? 0)
-  const stillFreezes = (stillTo?.freezes ?? 0) - (stillFrom?.freezes ?? 0)
-  console.log(`screen share held still for ${STILL_WINDOW_MS / 1000} s: +${stillKeyframes} keyframes, +${stillFreezes} freezes`)
   check(failures, 'screen share', stillKeyframes <= STILL_MAX_KEYFRAMES, `a still share brought ${stillKeyframes} keyframes in ${STILL_WINDOW_MS / 1000} s: its viewers are switching layers`)
-  check(failures, 'screen share', stillFreezes <= STILL_MAX_FREEZES, `a still share froze ${stillFreezes} times in ${STILL_WINDOW_MS / 1000} s`)
+  if (watchedFrom === null) {
+    check(failures, 'screen share', false, 'the viewer showed no share to watch while it was held still')
+  } else {
+    const stalledMs = Math.round(stillStallMs(publisher.stillScreen, shown.frames, watchedFrom, shown.at))
+    console.log(`screen share held still for ${STILL_WINDOW_MS / 1000} s: +${stillKeyframes} keyframes, ${shown.frames.length} frames shown, stalled ${stalledMs} ms beyond its refresh`)
+    check(failures, 'screen share', stalledMs <= STILL_MAX_STALL_MS, `a still share stalled ${stalledMs} ms beyond its refresh in ${STILL_WINDOW_MS / 1000} s, showing ${shown.frames.length} frames`)
+  }
 
   check(failures, 'screen share', await clickButtonByTitle(publisher, 'Stop sharing'), 'no "Stop sharing" button')
   const gone = await waitFor(viewer, remoteScreen, (v) => v === null, 20000)
@@ -668,6 +730,65 @@ async function checkScreenShare(failures, publisher, viewer) {
   const left = await evalJs(publisher, uploads)
   check(failures, 'screen share', !left.some((up) => up.share), `the share's connection stayed open after the share stopped: ${JSON.stringify(left)}`)
   check(failures, 'screen share', left.some((up) => !up.share), `stopping the share closed the camera's upload too: ${JSON.stringify(left)}`)
+}
+
+// Tailwind's md breakpoint: the narrowest window where the side panel takes
+// a column of its own instead of sliding over the stage.
+const SIDEBAR_COLUMN_MIN_WIDTH = 768
+
+const sidebarGeometry = `(() => {
+  const aside = document.querySelector('aside')
+  const main = document.querySelector('main')
+  if (!aside || !main) return null
+  const a = aside.getBoundingClientRect()
+  const m = main.getBoundingClientRect()
+  return {
+    asideLeft: Math.round(a.left),
+    asideRight: Math.round(a.right),
+    mainLeft: Math.round(m.left),
+    mainRight: Math.round(m.right),
+    scrollWidth: document.documentElement.scrollWidth,
+    width: window.innerWidth,
+  }
+})()`
+
+const SIDEBAR_LAYOUTS = [
+  {
+    name: 'column',
+    width: SIDEBAR_COLUMN_MIN_WIDTH,
+    holds: (g) => g.mainRight <= g.asideLeft,
+    expected: 'the stage ends where the side panel begins',
+  },
+  {
+    name: 'drawer',
+    width: SIDEBAR_COLUMN_MIN_WIDTH - 1,
+    holds: (g) => g.mainLeft === 0 && g.mainRight === g.width && g.asideLeft < g.width,
+    expected: 'the stage keeps the full width and the side panel slides over it',
+  },
+]
+
+// A pinned tile with thumbnails under it shares the window with the side
+// panel: beside it from the md breakpoint up, under it below; the page never
+// scrolls sideways.
+async function checkSidebarBesidePinned(failures, browser) {
+  const { cdp, sessionId } = browser
+  try {
+    for (const layout of SIDEBAR_LAYOUTS) {
+      const label = `sidebar as a ${layout.name} beside a pinned tile`
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: layout.width, height: 900, deviceScaleFactor: 1, mobile: false }, sessionId)
+      check(failures, label, await clickButtonByTitle(browser, 'Open chat'), 'no "Open chat" button')
+      const fits = await waitFor(
+        browser,
+        sidebarGeometry,
+        (g) => g !== null && g.scrollWidth <= g.width && g.asideRight <= g.width && layout.holds(g),
+        CONTROL_WAIT_MS,
+      )
+      check(failures, label, fits.ok, `in a ${layout.width}px window, expected no sideways scroll and that ${layout.expected}: ${JSON.stringify(fits.value)}`)
+      check(failures, label, await clickButtonByTitle(browser, 'Close chat'), 'no "Close chat" button')
+    }
+  } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId)
+  }
 }
 
 async function checkPinRoundTrip(failures, label, browser) {
@@ -801,6 +922,141 @@ async function checkTooltips(failures, browser) {
   await closed('after clicking away from a keyboard-focused control')
 }
 
+// A phone-sized window: narrower than Tailwind's sm breakpoint, where the
+// stage shows one member edge to edge under controls that hide.
+const PHONE_WINDOW = { width: 375, height: 700 }
+const SETTINGS_LABEL = 'Audio and video settings'
+const CONTROLS_HIDE_WAIT_MS = 5000
+
+const settingsPanel = `(() => {
+  const panel = document.querySelector('[data-slot="popover-content"]')
+  if (!panel) return null
+  const r = panel.getBoundingClientRect()
+  return {
+    left: Math.round(r.left),
+    top: Math.round(r.top),
+    right: Math.round(r.right),
+    bottom: Math.round(r.bottom),
+    microphone: panel.innerText.includes('Microphone'),
+    camera: panel.innerText.includes('Camera'),
+    width: window.innerWidth,
+    height: window.innerHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+  }
+})()`
+
+function phoneStage() {
+  const box = (el) => {
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) }
+  }
+  const self = document.querySelector('[data-corner]')
+  const footer = document.querySelector('footer')
+  return {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+    main: box(document.querySelector('[data-stage="main"]')),
+    self: box(self),
+    corner: self?.dataset.corner ?? null,
+    strip: [...document.querySelectorAll('[data-stage="strip"] [role="button"]')].map((el) => el.getAttribute('aria-label')),
+    unpin: Boolean(document.querySelector('[data-stage="main"] button[aria-label="Unpin"]')),
+    controlsShown: Number(getComputedStyle(footer).opacity) === 1 && getComputedStyle(footer).pointerEvents !== 'none',
+  }
+}
+
+const centreOf = (box) => ({ x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 })
+
+async function dragTo(browser, from, to) {
+  const move = (type, { x, y }, buttons) =>
+    browser.cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons, clickCount: 1 }, browser.sessionId)
+  await move('mousePressed', from, 1)
+  const steps = 10
+  for (let i = 1; i <= steps; i++) {
+    await move('mouseMoved', { x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps }, 1)
+  }
+  await move('mouseReleased', to, 0)
+}
+
+// A call of two on a phone: the other member fills the window, the
+// viewer's own camera sits in the top-left corner, and the controls hide
+// until a tap brings them back.
+async function checkPhoneStage(failures, browser) {
+  const label = 'phone stage'
+  const { cdp, sessionId } = browser
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...PHONE_WINDOW, deviceScaleFactor: 1, mobile: false }, sessionId)
+    const fills = await waitForCall(
+      browser,
+      phoneStage,
+      [],
+      (g) =>
+        g.main !== null &&
+        g.main.left === 0 &&
+        g.main.top === 0 &&
+        g.main.right === g.width &&
+        g.main.bottom === g.height &&
+        g.scrollWidth <= g.width &&
+        g.corner === 'top-left' &&
+        g.self.right < g.width / 2 &&
+        g.self.bottom < g.height / 2,
+      CONTROL_WAIT_MS,
+    )
+    check(failures, label, fills.ok, `expected the other member edge to edge and the viewer's camera top left: ${JSON.stringify(fills.value)}`)
+    if (!fills.ok) return
+
+    const hidden = await waitForCall(browser, phoneStage, [], (g) => !g.controlsShown, CONTROLS_HIDE_WAIT_MS)
+    check(failures, label, hidden.ok, 'the controls never hid over the full-window video')
+    await press(browser, centreOf(fills.value.main))
+    const shown = await waitForCall(browser, phoneStage, [], (g) => g.controlsShown, CONTROL_WAIT_MS)
+    check(failures, label, shown.ok, 'a tap on the video did not bring the controls back')
+    if (!shown.ok) return
+
+    await checkSettingsOnPhone(failures, browser)
+
+    const area = fills.value
+    await dragTo(browser, centreOf(area.self), { x: area.width - 40, y: area.height - 160 })
+    const moved = await waitForCall(browser, phoneStage, [], (g) => g.corner === 'bottom-right' && g.self.left > g.width / 2, CONTROL_WAIT_MS)
+    check(failures, label, moved.ok, `dragging the viewer's camera to the bottom right did not leave it there: ${JSON.stringify(moved.value)}`)
+    if (!moved.ok) return
+
+    await press(browser, centreOf(moved.value.self))
+    const pinned = await waitForCall(browser, phoneStage, [], (g) => g.self === null && g.strip.length === 1 && g.unpin, CONTROL_WAIT_MS)
+    check(failures, label, pinned.ok, `a tap on the viewer's camera did not pin it with the other member in the strip: ${JSON.stringify(pinned.value)}`)
+    check(failures, label, await clickButtonByTitle(browser, 'Unpin'), 'no "Unpin" button on the pinned camera')
+    const back = await waitForCall(browser, phoneStage, [], (g) => g.self !== null && g.strip.length === 0 && !g.unpin, CONTROL_WAIT_MS)
+    check(failures, label, back.ok, `unpinning did not bring the other member back to the full window: ${JSON.stringify(back.value)}`)
+  } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId)
+  }
+}
+
+// On a phone the device settings are reached through "More options", and
+// the panel they open fits the window.
+async function checkSettingsOnPhone(failures, browser) {
+  const label = 'settings on a phone'
+  const layout = await callJs(browser, callBarLayout)
+  const more = layout.controls.find((c) => c.label === 'More options')
+  check(failures, label, more, `no "More options" button in a ${PHONE_WINDOW.width}px window: ${JSON.stringify(layout.controls)}`)
+  if (!more) return
+  await press(browser, more)
+  const item = await waitForCall(browser, menuItemCentre, [SETTINGS_LABEL], Boolean, CONTROL_WAIT_MS)
+  check(failures, label, item.ok, `no "${SETTINGS_LABEL}" item in the "More options" menu`)
+  if (!item.ok) return
+  await press(browser, item.value)
+  const open = await waitFor(
+    browser,
+    settingsPanel,
+    (p) => p !== null && p.microphone && p.camera && p.left >= 0 && p.top >= 0 && p.right <= p.width && p.bottom <= p.height && p.scrollWidth <= p.width,
+    CONTROL_WAIT_MS,
+  )
+  check(failures, label, open.ok, `expected the microphone and camera settings open within the window: ${JSON.stringify(open.value)}`)
+  await pressKey(browser, 'Escape', 'Escape', 27)
+  const closed = await waitFor(browser, settingsPanel, (p) => p === null, CONTROL_WAIT_MS)
+  check(failures, label, closed.ok, 'Escape left the settings open')
+}
+
 // The buttons, tabs and menu items on the page that a screen reader
 // would announce without a name, each as its own markup, and whether
 // what was to be looked at is on the page at all.
@@ -893,6 +1149,7 @@ async function main() {
       await checkPinRoundTrip(failures, `pinning browser ${i}`, browser)
     }
     await checkTooltips(failures, browsers[1])
+    await checkPhoneStage(failures, browsers[1])
 
     await checkSimulcast(failures, browsers[0], browsers[1])
     await checkScreenShare(failures, browsers[0], browsers[1])

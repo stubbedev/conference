@@ -1,7 +1,10 @@
 package sfu
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 
@@ -35,6 +38,42 @@ func NewLoopbackEngine() (*Engine, func(), error) {
 // BrowserMaxBitrate is the REMB that limits nothing.
 const BrowserMaxBitrate = browserMaxBitrate
 
-const RembRepeatInterval = rembRepeatInterval
+type RembTicks struct {
+	Measure chan<- time.Time
+	Repeat  chan<- time.Time
+}
+
+func NewHubWithRembTicks(cfg HubConfig) (*Hub, RembTicks) {
+	measure := make(chan time.Time)
+	repeat := make(chan time.Time)
+
+	hub := NewHub(cfg)
+	hub.rembTicks = func() rembTicks { return rembTicks{measure: measure, repeat: repeat, stop: func() {}} }
+
+	return hub, RembTicks{Measure: measure, Repeat: repeat}
+}
 
 const MaxCaptionCiphertext = maxCaptionCiphertext
+
+var errMemberGone = errors.New("member gone")
+
+func (m *Member) DesyncDown(sourceID string, offer webrtc.SessionDescription) error {
+	result := make(chan error, 1)
+
+	m.enqueue(func() { result <- m.downs[sourceID].pc.SetRemoteDescription(offer) })
+
+	select {
+	case err := <-result:
+		return err
+	case <-m.done:
+		return fmt.Errorf("desync down-%s: %w", sourceID, errMemberGone)
+	}
+}
+
+const MaxAnswerRefusals = maxAnswerRefusals
+
+const MsgBarrier = "barrier"
+
+func (m *Member) Barrier() {
+	m.enqueue(func() { m.send(Message{Type: MsgBarrier}) })
+}

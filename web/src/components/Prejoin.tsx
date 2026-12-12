@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Contrast, Loader2, RotateCcw, ShieldCheck } from 'lucide-react'
 
-import { blurToggleLabel, FALLBACK_ASPECT_RATIO } from '@/hooks/media'
+import { FALLBACK_ASPECT_RATIO } from '@/hooks/media'
 import { Button } from '@/components/ui/button'
 import { DeviceToggle } from '@/components/DeviceToggle'
 import { Disclosure } from '@/components/Disclosure'
@@ -9,6 +9,7 @@ import { Hint } from '@/components/Hint'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { VideoTile } from '@/components/VideoTile'
+import { blurToggleLabel, type BlurState } from '@/lib/blur-state'
 
 interface PrejoinProps {
   roomName: string
@@ -21,8 +22,7 @@ interface PrejoinProps {
   name: string
   mic: boolean
   cam: boolean
-  /** Whether the camera goes out with its background blurred. */
-  blur: boolean
+  blur: BlurState
   canBlur: boolean
   onNameChange: (name: string) => void
   onToggleMic: () => void
@@ -118,14 +118,15 @@ export function Prejoin({
                 {canBlur && (
                   <Hint label={blurToggleLabel(blur)}>
                     <Button
-                      variant={blur ? 'default' : 'secondary'}
+                      variant={blur === 'off' ? 'secondary' : 'default'}
                       size="icon"
                       className="size-12 rounded-full [&_svg]:size-5"
-                      aria-pressed={blur}
+                      aria-pressed={blur !== 'off'}
+                      aria-busy={blur === 'starting'}
                       disabled={!cam}
                       onClick={onToggleBlur}
                     >
-                      <Contrast />
+                      {blur === 'starting' ? <Loader2 className="animate-spin" /> : <Contrast />}
                     </Button>
                   </Hint>
                 )}

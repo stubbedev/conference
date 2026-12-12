@@ -341,9 +341,15 @@ func (c *modelCache) stream(w http.ResponseWriter, r *http.Request, name string,
 	w.WriteHeader(http.StatusOK)
 
 	buffer := make([]byte, min(streamChunk, file.size))
+	response := http.NewResponseController(w)
 
 	for offset := int64(0); offset < file.size; {
 		if offset >= limit {
+			err = response.Flush()
+			if err != nil {
+				return
+			}
+
 			limit, err = joined.wait(offset)
 			if err != nil {
 				panic(http.ErrAbortHandler)
@@ -478,17 +484,15 @@ func (c *modelCache) download(ctx context.Context, file hubFile, into *download,
 		return fmt.Errorf("%w from %s: %d bytes, want %d", errDownloadSize, c.hub.url(file), written, file.size)
 	}
 
+	if sum != nil {
+		if digest := sum.Sum(nil); !bytes.Equal(digest, file.digest.sum) {
+			return fmt.Errorf("%w from %s: %s %x, want %x", errDigest, c.hub.url(file), file.digest.algorithm, digest, file.digest.sum)
+		}
+	}
+
 	err = writer.Sync()
 	if err != nil {
 		return fmt.Errorf("write the download of %s: %w", c.hub.url(file), err)
-	}
-
-	if sum == nil {
-		return nil
-	}
-
-	if digest := sum.Sum(nil); !bytes.Equal(digest, file.digest.sum) {
-		return fmt.Errorf("%w from %s: %s %x, want %x", errDigest, c.hub.url(file), file.digest.algorithm, digest, file.digest.sum)
 	}
 
 	return nil
