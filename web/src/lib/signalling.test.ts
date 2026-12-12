@@ -44,6 +44,12 @@ test('an error names the connection whose negotiation it ended, or none', () => 
   assert.equal(refusal({ type: 'error', code: 'srd', text: 'sfu: bad request' }), 'its pc is not a connection')
 })
 
+test('the server closes only connections it carries media to the member on', () => {
+  assert.deepEqual(parseServerMessage(JSON.stringify({ type: 'close', pc: 'down-bo' })), { type: 'close', pc: 'down-bo' })
+  assert.equal(refusal({ type: 'close', pc: 'up' }), 'its pc is not a downstream connection')
+  assert.equal(refusal({ type: 'close', pc: 'down-' }), 'its pc is not a downstream connection')
+})
+
 test('a nested field is named by its path', () => {
   const welcome = written.find((message) => message.type === 'welcome')
   assert.ok(welcome)

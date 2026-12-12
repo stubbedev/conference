@@ -1534,6 +1534,24 @@ func (m *Member) ensureDownConnection(sourceID string) *DownPeer {
 	return down
 }
 
+func (m *Member) replaceDownPeer(down *DownPeer) {
+	delete(m.downs, down.sourceID)
+
+	closeErr := down.pc.Close()
+	if closeErr != nil {
+		m.fail("pc-close", fmt.Errorf("sfu: close %s to replace it: %w", down.pcID(), closeErr))
+	}
+
+	if source := m.room.member(down.sourceID); source != nil {
+		for _, up := range source.upstreamPeers() {
+			up.dropViewer(m.ID)
+		}
+	}
+
+	m.send(Message{Type: msgClose, PC: down.pcID()})
+	m.ensureDownPeer(down.sourceID)
+}
+
 // removeDownTracks stops forwarding upstream tracks of sourceID to this
 // member and renegotiates once.
 func (m *Member) removeDownTracks(sourceID string, keys []trackKey) {
@@ -2747,14 +2765,12 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 
 func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}
+	first := dp.pc.CurrentRemoteDescription() == nil
 
 	err := dp.pc.SetRemoteDescription(answer)
 	if err != nil {
 		viewer.failNegotiation(dp.pcID(), "srd", err)
-
-		if !dp.offerOut() {
-			dp.settleOffer(viewer)
-		}
+		dp.answerRefused(first, viewer)
 
 		return
 	}
@@ -2771,6 +2787,16 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 	})
 
 	dp.settleOffer(viewer)
+}
+
+func (dp *DownPeer) answerRefused(first bool, viewer *Member) {
+	switch {
+	case dp.offerOut():
+	case first:
+		viewer.replaceDownPeer(dp)
+	default:
+		dp.settleOffer(viewer)
+	}
 }
 
 func (dp *DownPeer) offerOut() bool {

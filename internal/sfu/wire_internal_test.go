@@ -60,6 +60,7 @@ func serverMessages() []Message {
 				UsernameFragment: nil,
 			},
 		},
+		{Type: msgClose, PC: downBo},
 		{Type: msgTranslateToken, Token: "speech-token"},
 	}
 }

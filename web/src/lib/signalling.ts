@@ -137,6 +137,7 @@ const VARIANTS = [
     pc: connection,
     candidate: record({ candidate: text, sdpMid: nullable(text), sdpMLineIndex: nullable(count), usernameFragment: nullable(text) }),
   }),
+  variant('close', { pc: downstream }),
   variant('translate-token', { token: label }),
 ]
 

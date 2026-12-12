@@ -8,12 +8,12 @@
 import { isE2EEStats, type E2EEStats, type TransformOptions, type WorkerMessage } from '@/lib/e2ee'
 import { errorText } from '@/lib/errors'
 import { sendsBothLayers } from '@/lib/layer-probe'
+import { downstreamId, Downstreams, sourceOf } from '@/lib/downstreams'
 import { AnswerTimeout, Negotiation } from '@/lib/negotiation'
 import { unreceived } from '@/lib/received'
 import { decryptChat, encryptChat } from '@/lib/roomkeys'
 import { parseChatText, Refusals, type Refused } from '@/lib/sealed'
 import {
-  DOWN_PREFIX,
   isUpstreamId,
   MEDIA_UP,
   parseServerMessage,
@@ -113,10 +113,6 @@ const ANY_ROOM: Room = { inCall: () => true, translated: () => true }
 const QUALITY_SAMPLE_MS = 2000
 
 const ANSWER_TIMEOUT_MS = 10_000
-
-function downstreamId(sourceId: string): DownstreamId {
-  return `${DOWN_PREFIX}${sourceId}`
-}
 
 function streamKey(sourceId: string, kind: TileKind): string {
   return `${sourceId}:${kind}`
@@ -348,8 +344,12 @@ export class RoomClient {
   private ws: WebSocket | null = null
   private opts: RoomClientOptions
   private ups = new Map<UpstreamId, Upstream>()
-  private downs = new Map<string, Downstream>()
-  private pendingIce = new Map<string, RTCIceCandidateInit[]>()
+  private downs = new Downstreams<Downstream>({
+    open: (sourceId) => this.openDown(sourceId),
+    close: (_, down) => this.closedDown(down),
+    iceFailed: (sourceId, err) => console.warn(`ice from ${sourceId}`, err),
+  })
+  private pendingIce = new Map<UpstreamId, RTCIceCandidateInit[]>()
   private members = new Map<string, MemberInfo>()
   private translationTrackLangs = new Map<string, string>()
   private translationSenders: RTCRtpSender[] = []
@@ -816,7 +816,7 @@ export class RoomClient {
     this.stopQualityWatch()
     this.ws?.close()
     this.closeUps()
-    for (const sourceId of [...this.downs.keys()]) this.closeDown(sourceId)
+    this.downs.closeAll()
     this.worker.terminate()
   }
 
@@ -989,7 +989,10 @@ export class RoomClient {
         return
       }
       case 'offer':
-        await this.handleDownOffer(msg.pc.slice(DOWN_PREFIX.length), msg.sdp, msg.tracks)
+        await this.handleDownOffer(sourceOf(msg.pc), msg.sdp, msg.tracks)
+        return
+      case 'close':
+        this.downs.close(sourceOf(msg.pc))
         return
       case 'ice':
         this.handleIce(msg.pc, msg.candidate)
@@ -1091,14 +1094,13 @@ export class RoomClient {
     }
     if (this.memberLangs.delete(id)) this.elect()
     const known = this.members.delete(id)
-    this.closeDown(id)
+    this.downs.close(id)
     if (known) this.emit('member-gone', { id })
     return known
   }
 
   private openDown(sourceId: string): Downstream {
     const down: Downstream = { pc: this.newPC(downstreamId(sourceId)), kinds: new Map(), tracks: new Map() }
-    this.downs.set(sourceId, down)
     this.startQualityWatch()
     down.pc.ontrack = (ev) => {
       this.installTransform(ev.receiver)
@@ -1124,12 +1126,8 @@ export class RoomClient {
     return down
   }
 
-  /** Closes the connection a source's media arrives on; every track it carried goes with it. */
-  private closeDown(sourceId: string): void {
-    const down = this.downs.get(sourceId)
-    if (!down) return
-
-    this.downs.delete(sourceId)
+  /** Closes the connection a source's media arrived on; every track it carried goes with it. */
+  private closedDown(down: Downstream): void {
     this.closePC(down.pc)
     this.removeTracks(down, [...down.tracks])
   }
@@ -1142,7 +1140,7 @@ export class RoomClient {
   }
 
   private async handleDownOffer(sourceId: string, sdp: string, tracks: readonly AnnouncedTrack[]): Promise<void> {
-    const down = this.downs.get(sourceId) ?? this.openDown(sourceId)
+    const down = this.downs.offered(sourceId)
     const { pc } = down
 
     const { kinds, refused } = announcedKinds(tracks)
@@ -1150,7 +1148,7 @@ export class RoomClient {
     for (const entry of refused) console.warn(`sfu: ${sourceId} announced a track this client cannot place:`, entry)
 
     await pc.setRemoteDescription({ type: 'offer', sdp })
-    this.flushIce(downstreamId(sourceId), pc)
+    this.downs.flush(sourceId)
 
     for (const receiver of pc.getReceivers()) this.installTransform(receiver)
 
@@ -1165,11 +1163,15 @@ export class RoomClient {
   }
 
   private handleIce(id: UpstreamId | DownstreamId, candidate: RTCIceCandidateInit): void {
-    const pc = isUpstreamId(id) ? this.ups.get(id)?.pc : this.downs.get(id.slice(DOWN_PREFIX.length))?.pc
+    if (!isUpstreamId(id)) {
+      this.downs.candidate(sourceOf(id), candidate)
+      return
+    }
+    const pc = this.ups.get(id)?.pc
     // A publishing connection exists before the server learns of it, so a
     // candidate for one that is gone trails its close and has nowhere to go.
-    if (isUpstreamId(id) && !pc) return
-    if (!pc || !pc.remoteDescription) {
+    if (!pc) return
+    if (!pc.remoteDescription) {
       const queue = this.pendingIce.get(id) ?? []
       queue.push(candidate)
       this.pendingIce.set(id, queue)
@@ -1179,7 +1181,7 @@ export class RoomClient {
     pc.addIceCandidate(candidate).catch((err) => console.warn('ice', err))
   }
 
-  private flushIce(pcId: string, pc: RTCPeerConnection): void {
+  private flushIce(pcId: UpstreamId, pc: RTCPeerConnection): void {
     const queue = this.pendingIce.get(pcId)
     if (!queue) return
 

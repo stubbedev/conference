@@ -42,5 +42,6 @@
       "usernameFragment": null
     }
   },
+  { "type": "close", "pc": "down-bo" },
   { "type": "translate-token", "token": "speech-token" }
 ]

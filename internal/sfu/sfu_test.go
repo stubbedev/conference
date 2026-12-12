@@ -3,6 +3,7 @@ package sfu_test
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -447,6 +448,16 @@ func pumpMedia(track *webrtc.TrackLocalStaticSample) {
 func onDownOffer(t *testing.T, viewer *testPeer, peerConn *webrtc.PeerConnection, offer sfu.Message) {
 	t.Helper()
 
+	viewer.member.Handle(sfu.Message{Type: "answer", PC: offer.PC, SDP: answerDownOffer(t, viewer, peerConn, offer)})
+
+	sourceID := strings.TrimPrefix(offer.PC, "down-")
+
+	viewer.member.Handle(sfu.Message{Type: "pli", Member: sourceID})
+}
+
+func answerDownOffer(t *testing.T, viewer *testPeer, peerConn *webrtc.PeerConnection, offer sfu.Message) string {
+	t.Helper()
+
 	err := viewer.setRemote(offer.PC, webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer.SDP})
 	if err != nil {
 		t.Fatalf("viewer srd: %v", err)
@@ -462,11 +473,7 @@ func onDownOffer(t *testing.T, viewer *testPeer, peerConn *webrtc.PeerConnection
 		t.Fatalf("viewer sld: %v", err)
 	}
 
-	viewer.member.Handle(sfu.Message{Type: "answer", PC: offer.PC, SDP: peerConn.LocalDescription().SDP})
-
-	sourceID := strings.TrimPrefix(offer.PC, "down-")
-
-	viewer.member.Handle(sfu.Message{Type: "pli", Member: sourceID})
+	return peerConn.LocalDescription().SDP
 }
 
 // viewerPC lazily creates the viewer's answering peer connection.
@@ -793,6 +800,57 @@ func TestAnswerFailingAfterItEndedTheRoundLetsANewTrackBeOffered(t *testing.T) {
 	video, _, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantVideo, "video track offered after a failed answer")
 
 	expectRTP(t, video)
+}
+
+func withoutLines(sdp, prefix string) string {
+	lines := strings.SplitAfter(sdp, "\r\n")
+
+	return strings.Join(slices.DeleteFunc(lines, func(line string) bool { return strings.HasPrefix(line, prefix) }), "")
+}
+
+func sdpLines(sdp, prefix string) []string {
+	return slices.DeleteFunc(strings.Split(sdp, "\r\n"), func(line string) bool { return !strings.HasPrefix(line, prefix) })
+}
+
+func TestHalfAppliedFirstAnswerReplacesTheDownConnection(t *testing.T) {
+	t.Parallel()
+
+	const iceUfrag = "a=ice-ufrag:"
+
+	engine, _, viewer := audioCall(t)
+
+	offer := viewer.next(t, msgOffer)
+	stale := viewerPC(t, viewer, engine, nil, offer, make(chan *webrtc.TrackRemote, 4))
+
+	refuseAnswer(t, viewer, offer, withoutLines(answerDownOffer(t, viewer, stale, offer), iceUfrag))
+
+	closed := viewer.next(t, "close")
+	if closed.PC != offer.PC {
+		t.Fatalf("closed %q after its first answer was refused, want %q", closed.PC, offer.PC)
+	}
+
+	fresh := viewer.next(t, msgOffer)
+	if fresh.PC != offer.PC {
+		t.Fatalf("the fresh offer is on %q, want %q", fresh.PC, offer.PC)
+	}
+
+	if slices.Equal(sdpLines(fresh.SDP, iceUfrag), sdpLines(offer.SDP, iceUfrag)) {
+		t.Fatalf("the fresh offer carries the refused connection's ICE credentials %v", sdpLines(offer.SDP, iceUfrag))
+	}
+
+	err := stale.Close()
+	if err != nil {
+		t.Fatalf("close the stale viewer pc: %v", err)
+	}
+
+	kinds := make(chan *webrtc.TrackRemote, 4)
+	peerConn := viewerPC(t, viewer, engine, nil, fresh, kinds)
+
+	onDownOffer(t, viewer, peerConn, fresh)
+
+	_, audio, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantAudio, "audio on the connection that replaced the refused one")
+
+	expectRTP(t, audio)
 }
 
 func TestUnparsableAnswerLeavesTheOfferOpenForAValidOne(t *testing.T) {
