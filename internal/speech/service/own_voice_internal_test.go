@@ -25,6 +25,7 @@ const (
 	envCloning   = "VOICE_CLONING"
 	modelConvert = "chatterbox-vc"
 	sampleText   = "hej du"
+	heardGerman  = "hallo"
 )
 
 // recordingVoice is a voice engine that remembers whether each request
@@ -121,9 +122,9 @@ func TestOwnVoiceFallsBackToTheStockVoice(t *testing.T) {
 	opened, out := newOwnVoiceSession(t, "true", engines)
 
 	job := sentence(t, opened, voiceOwn, 1)
-	job.own = &reference{wav: []byte("RIFF"), text: "hallo", stock: voiceFemale}
+	job.own = &reference{wav: []byte("RIFF"), text: heardGerman, stock: voiceFemale}
 
-	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: "hallo"}, nil)
+	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: heardGerman}, nil)
 
 	if got := engines.seen(); !slices.Equal(got, []bool{true, false}) {
 		t.Fatalf("voice calls %v, want the cloned one then the stock one", got)
@@ -147,7 +148,7 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 	opened.setVoiceTargets([]string{})
 
 	english := mustLanguage(t, opened.settings, "en")
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: "hallo"}, nil)
+	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
 
 	out.waitFor(t, finalCaption("en"))
 
@@ -156,7 +157,7 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 	}
 
 	opened.setVoiceTargets(nil)
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: "hallo"}, nil)
+	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
 
 	if calls := engines.seen(); len(calls) != 1 {
 		t.Fatalf("without voiceTargets every target is spoken; got %d calls", len(calls))
@@ -445,9 +446,9 @@ func TestFailedConversionKeepsTheStockVoice(t *testing.T) {
 	opened, out := newOwnVoiceSession(t, "true", engines)
 
 	job := sentence(t, opened, voiceOwn, 1)
-	job.own = &reference{wav: []byte("RIFF"), text: "hallo", stock: voiceFemale}
+	job.own = &reference{wav: []byte("RIFF"), text: heardGerman, stock: voiceFemale}
 
-	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: "hallo"}, nil)
+	opened.translate(t.Context(), opened.speaker, job, mustLanguage(t, opened.settings, "en"), line{seq: 0, text: heardGerman}, nil)
 
 	if got := engines.seen(); !slices.Equal(got, []bool{true}) {
 		t.Fatalf("voice calls %v, want only the one whose conversion failed", got)

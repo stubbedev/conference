@@ -417,7 +417,7 @@ func TestSentenceCutAtAPauseIsTranslatedWhole(t *testing.T) {
 	}
 
 	samples = append(samples, make([]int16, vad.Rate)...)
-	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: ""}
+	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: "", Sample: false}
 
 	for offset := 0; offset < len(samples); offset += chunk {
 		err = opened.audio(ctx, header, samples[offset:min(offset+chunk, len(samples))])
