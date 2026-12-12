@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"slices"
@@ -1062,8 +1063,12 @@ func (m *Member) enqueue(task func()) {
 	}
 }
 
-func (m *Member) fail(code string, err error) {
+func (m *Member) logError(code string, err error) {
 	log.Printf("room %s member %s: %s: %v", m.room.slug, m.ID, code, err)
+}
+
+func (m *Member) fail(code string, err error) {
+	m.logError(code, err)
 	m.send(Message{Type: msgError, Code: code, Text: err.Error()})
 }
 
@@ -1314,7 +1319,11 @@ func (m *Member) closeUpstream(which Upstream) {
 		keys = append(keys, track.key)
 	}
 
-	upPeer.close()
+	err := upPeer.close("after its publisher closed it")
+	if err != nil {
+		m.fail(codePCClose, err)
+	}
+
 	m.room.notifyTracksRemoved(m.ID, keys)
 }
 
@@ -1549,10 +1558,21 @@ func (m *Member) replaceDownPeer(down *DownPeer) {
 func (m *Member) closeDownPeer(down *DownPeer, purpose string) {
 	delete(m.downs, down.sourceID)
 
-	closeErr := down.pc.Close()
-	if closeErr != nil {
-		m.fail("pc-close", fmt.Errorf("sfu: close %s %s: %w", down.pcID(), purpose, closeErr))
+	err := closePeerConnection(down.pc, down.pcID(), purpose)
+	if err != nil {
+		m.fail(codePCClose, err)
 	}
+}
+
+const codePCClose = "pc-close"
+
+func closePeerConnection(pc io.Closer, pcID, purpose string) error {
+	err := pc.Close()
+	if err != nil {
+		return fmt.Errorf("sfu: close %s %s: %w", pcID, purpose, err)
+	}
+
+	return nil
 }
 
 func (m *Member) discardDownPeer(down *DownPeer) {
@@ -1609,15 +1629,24 @@ func (m *Member) onPeerLeft(leftID string) {
 }
 
 func (m *Member) teardown() {
+	const purpose = "as its member left"
+
 	for which := range upstreamCount {
 		if up := m.upstream(which); up != nil {
-			up.close()
+			err := up.close(purpose)
+			if err != nil {
+				m.logError(codePCClose, err)
+			}
+
 			m.setUpstream(which, nil)
 		}
 	}
 
 	for id, down := range m.downs {
-		_ = down.pc.Close()
+		err := closePeerConnection(down.pc, down.pcID(), purpose)
+		if err != nil {
+			m.logError(codePCClose, err)
+		}
 
 		delete(m.downs, id)
 	}
@@ -2461,12 +2490,12 @@ func (up *UpPeer) dropViewer(viewerID string) {
 	}
 }
 
-func (up *UpPeer) close() {
+func (up *UpPeer) close(purpose string) error {
 	for _, track := range up.trackSnapshot() {
 		track.close()
 	}
 
-	_ = up.pc.Close()
+	return closePeerConnection(up.pc, up.which.PCID(), purpose)
 }
 
 // downSend pairs a forwarded local track with its logical kind.
