@@ -27,10 +27,9 @@ jobs:
         run: go test ./...
         env:
           CGO_ENABLED: "0"
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       - name: lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: latest
+        run: nix run --inputs-from . nixpkgs#golangci-lint -- run ./...
 
   web:
     runs-on: ubuntu-latest
