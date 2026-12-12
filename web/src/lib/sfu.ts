@@ -8,6 +8,7 @@
 import { isE2EEStats, type E2EEStats, type TransformOptions, type WorkerMessage } from '@/lib/e2ee'
 import { errorText } from '@/lib/errors'
 import { sendsBothLayers } from '@/lib/layer-probe'
+import { AnswerTimeout, Negotiation } from '@/lib/negotiation'
 import { unreceived } from '@/lib/received'
 import { decryptChat, encryptChat } from '@/lib/roomkeys'
 import { parseChatText, Refusals, type Refused } from '@/lib/sealed'
@@ -23,7 +24,6 @@ import {
   type ServerMessage,
   type UpstreamId,
 } from '@/lib/signalling'
-import { settled } from '@/lib/settled'
 import { Election } from '@/lib/speech/election'
 import { Serial } from '@/lib/speech/serial'
 import {
@@ -112,6 +112,8 @@ const ANY_ROOM: Room = { inCall: () => true, translated: () => true }
 /** How often a viewer's own statistics are checked for trouble. */
 const QUALITY_SAMPLE_MS = 2000
 
+const ANSWER_TIMEOUT_MS = 10_000
+
 function downstreamId(sourceId: string): DownstreamId {
   return `${DOWN_PREFIX}${sourceId}`
 }
@@ -125,10 +127,10 @@ function streamKey(sourceId: string, kind: TileKind): string {
 // congestion control and holds its bandwidth estimate up with REMB, so it
 // stays high while the screen is still instead of settling on what idling
 // sends.
-/** One publishing connection and its chain of serialized offers. */
+/** One publishing connection and its offers, each answered before the next is made. */
 interface Upstream {
   pc: RTCPeerConnection
-  negotiation: Promise<void>
+  negotiation: Negotiation
 }
 
 /** The connection one source's media arrives on, and what it carries. */
@@ -580,7 +582,7 @@ export class RoomClient {
 
   private openUp(id: UpstreamId): RTCPeerConnection {
     const pc = this.newPC(id)
-    this.ups.set(id, { pc, negotiation: Promise.resolve() })
+    this.ups.set(id, { pc, negotiation: new Negotiation(id, ANSWER_TIMEOUT_MS) })
     return pc
   }
 
@@ -591,6 +593,7 @@ export class RoomClient {
 
     this.ups.delete(id)
     this.pendingIce.delete(id)
+    up.negotiation.close()
     this.closePC(up.pc)
     return true
   }
@@ -937,22 +940,19 @@ export class RoomClient {
     return transceiver.sender
   }
 
-  // Offers are serialized per connection: a second
-  // createOffer/setLocalDescription overlapping the first (two
-  // translation tracks added at once) makes Chrome reject the
-  // description as modified.
-  private sendUpOffer(id: UpstreamId): Promise<void> {
+  private async sendUpOffer(id: UpstreamId): Promise<void> {
     const up = this.ups.get(id)
-    if (!up) return Promise.reject(new Error(`Offer on ${id}, which is not open.`))
+    if (!up) throw new Error(`Offer on ${id}, which is not open.`)
 
-    const next = up.negotiation.then(() => this.negotiateUp(id, up.pc))
-    up.negotiation = settled(next)
-    return next
+    try {
+      await up.negotiation.offer(() => this.negotiateUp(id, up.pc))
+    } catch (err) {
+      if (err instanceof AnswerTimeout && !this.closing) this.ws?.close()
+      throw err
+    }
   }
 
   private async negotiateUp(id: UpstreamId, pc: RTCPeerConnection): Promise<void> {
-    if (this.ups.get(id)?.pc !== pc) return
-
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
 
@@ -979,10 +979,12 @@ export class RoomClient {
   private async handle(msg: RoomMessageFromServer): Promise<void> {
     switch (msg.type) {
       case 'answer': {
-        const pc = this.ups.get(msg.pc)?.pc
-        if (!pc) return
-        await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
-        this.flushIce(msg.pc, pc)
+        const up = this.ups.get(msg.pc)
+        if (!up) return
+        await up.negotiation.answered(async () => {
+          await up.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+          this.flushIce(msg.pc, up.pc)
+        })
         return
       }
       case 'offer':
