@@ -58,7 +58,13 @@ func newHub(base *url.URL) hub {
 }
 
 func (h hub) url(file hubFile) string {
-	return h.base.JoinPath(file.repo, "resolve", file.revision, file.name).String()
+	address := h.base
+
+	for _, segment := range file.pathSegments() {
+		address = address.JoinPath(url.PathEscape(segment))
+	}
+
+	return address.String()
 }
 
 // open starts fetching file, waiting out a rate limit as long as the hub

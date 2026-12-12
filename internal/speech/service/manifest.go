@@ -78,6 +78,10 @@ func (f hubFile) etag() string {
 	return `"` + f.revision + `"`
 }
 
+func (f hubFile) pathSegments() []string {
+	return slices.Concat(strings.Split(f.repo, "/"), []string{"resolve", f.revision}, strings.Split(f.name, "/"))
+}
+
 // manifest is every file the browsers may load, by its path under
 // ModelsPath.
 type manifest map[string]hubFile
