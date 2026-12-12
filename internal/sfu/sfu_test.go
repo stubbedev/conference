@@ -747,6 +747,14 @@ func expectRefusal(t *testing.T, viewer *testPeer, code, pcID string) {
 func audioCall(t *testing.T) (*sfu.Engine, *testPeer, *testPeer) {
 	t.Helper()
 
+	engine, hub, publisher := audioPublisher(t)
+
+	return engine, publisher, newTestPeer(t, hub, engine, "bob", false)
+}
+
+func audioPublisher(t *testing.T) (*sfu.Engine, *sfu.Hub, *testPeer) {
+	t.Helper()
+
 	engine, closeEngine, err := sfu.NewLoopbackEngine()
 	if err != nil {
 		t.Fatalf("engine: %v", err)
@@ -761,7 +769,7 @@ func audioCall(t *testing.T) (*sfu.Engine, *testPeer, *testPeer) {
 
 	go pumpMedia(audioTrack)
 
-	return engine, publisher, newTestPeer(t, hub, engine, "bob", false)
+	return engine, hub, publisher
 }
 
 func expectRTP(t *testing.T, track *webrtc.TrackRemote) {
@@ -946,6 +954,93 @@ func TestFailedLocalOfferReplacesTheDownConnection(t *testing.T) {
 	expectRefusal(t, viewer, "sld", downID(publisher))
 
 	expectRTP(t, expectDownReplaced(t, viewer, engine, stale, downID(publisher), wantVideo))
+}
+
+func refuseUntilReplaced(t *testing.T, viewer *testPeer, offer sfu.Message, refusals int) sfu.Message {
+	t.Helper()
+
+	for range refusals {
+		refuseAnswer(t, viewer, offer, unparsable(offer.SDP))
+
+		if closed := viewer.next(t, "close"); closed.PC != offer.PC {
+			t.Fatalf("closed %q, want %q", closed.PC, offer.PC)
+		}
+
+		offer = viewer.next(t, msgOffer)
+	}
+
+	return offer
+}
+
+func expectNoOffer(t *testing.T, viewer *testPeer) {
+	t.Helper()
+
+	viewer.member.Barrier()
+
+	deadline := time.After(testTimeout)
+
+	for {
+		select {
+		case msg := <-viewer.out:
+			if msg.Type == msgOffer {
+				t.Fatalf("offered again after the connection was abandoned: %+v", msg)
+			}
+
+			if msg.Type == sfu.MsgBarrier {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the barrier")
+		}
+	}
+}
+
+func TestViewerRefusingEveryAnswerIsNoLongerOffered(t *testing.T) {
+	t.Parallel()
+
+	engine, hub, publisher := audioPublisher(t)
+	viewer := newTestPeer(t, hub, engine, "bob", false)
+	control := newTestPeer(t, hub, engine, "carol", false)
+
+	offer := refuseUntilReplaced(t, viewer, viewer.next(t, msgOffer), sfu.MaxAnswerRefusals-1)
+
+	refuseAnswer(t, viewer, offer, unparsable(offer.SDP))
+
+	if closed := viewer.next(t, "close"); closed.PC != offer.PC {
+		t.Fatalf("closed %q, want %q", closed.PC, offer.PC)
+	}
+
+	expectRefusal(t, viewer, "negotiation-abandoned", downID(publisher))
+	expectNoOffer(t, viewer)
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	subscribeLoop(t, control, engine, nil, make(chan *webrtc.TrackRemote, 4), wantVideo, "video at the control viewer")
+	publisher.member.Barrier()
+	publisher.next(t, sfu.MsgBarrier)
+	expectNoOffer(t, viewer)
+}
+
+func TestAppliedAnswerResetsTheRefusalCount(t *testing.T) {
+	t.Parallel()
+
+	engine, publisher, viewer := audioCall(t)
+
+	offer := refuseUntilReplaced(t, viewer, viewer.next(t, msgOffer), sfu.MaxAnswerRefusals-1)
+
+	peerConn := viewerPC(t, viewer, engine, nil, offer, make(chan *webrtc.TrackRemote, 4))
+	onDownOffer(t, viewer, peerConn, offer)
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	offer = refuseUntilReplaced(t, viewer, viewer.next(t, msgOffer), sfu.MaxAnswerRefusals-1)
+	if offer.PC != downID(publisher) {
+		t.Fatalf("offered on %q, want %q", offer.PC, downID(publisher))
+	}
 }
 
 func TestModerationSetsLanguage(t *testing.T) {

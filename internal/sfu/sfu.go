@@ -67,6 +67,8 @@ const (
 const (
 	taskQueueDepth = 64
 
+	maxAnswerRefusals = 3
+
 	// Minimum spacing between keyframe requests forwarded for one
 	// viewer, so a PLI burst cannot thrash the publisher's encoder.
 	keyframeRequestInterval = 200 * time.Millisecond
@@ -100,6 +102,8 @@ var (
 	errRoomClosed = errors.New("sfu: room closed")
 	ErrBadRequest = errors.New("sfu: bad request")
 	ErrForbidden  = errors.New("sfu: moderator access required")
+
+	errAnswersRefused = errors.New("sfu: every answer was refused")
 
 	// ErrRecordingActive rejects a second recorder while one is announced.
 	ErrRecordingActive = errors.New("sfu: the call is already being recorded")
@@ -419,7 +423,8 @@ func newMember(room *Room, short uint32, req JoinRequest, send func(Message)) *M
 		downs:  map[string]*DownPeer{},
 		state:  State{Mic: false, Cam: false, Sharing: false},
 
-		layerPrefs: map[layeredStream]int{},
+		layerPrefs:     map[layeredStream]int{},
+		answerRefusals: map[string]int{},
 	}
 }
 
@@ -921,6 +926,8 @@ type Member struct {
 	// layerPrefs maps a source's simulcast streams to the highest layer
 	// this member's layout can use; guarded by mu.
 	layerPrefs map[layeredStream]int
+
+	answerRefusals map[string]int
 }
 
 // layeredStream names one simulcast stream of a source: its camera or
@@ -1462,7 +1469,7 @@ func (m *Member) handleICE(msg Message) {
 // forwarded, and renegotiates once.
 func (m *Member) ensureDownPeer(sourceID string) {
 	source := m.room.member(sourceID)
-	if source == nil {
+	if source == nil || m.abandoned(sourceID) {
 		return
 	}
 
@@ -1539,13 +1546,17 @@ func (m *Member) replaceDownPeer(down *DownPeer) {
 	m.ensureDownPeer(down.sourceID)
 }
 
-func (m *Member) discardDownPeer(down *DownPeer) {
+func (m *Member) closeDownPeer(down *DownPeer, purpose string) {
 	delete(m.downs, down.sourceID)
 
 	closeErr := down.pc.Close()
 	if closeErr != nil {
-		m.fail("pc-close", fmt.Errorf("sfu: close %s to discard it: %w", down.pcID(), closeErr))
+		m.fail("pc-close", fmt.Errorf("sfu: close %s %s: %w", down.pcID(), purpose, closeErr))
 	}
+}
+
+func (m *Member) discardDownPeer(down *DownPeer) {
+	m.closeDownPeer(down, "to discard it")
 
 	if source := m.room.member(down.sourceID); source != nil {
 		for _, up := range source.upstreamPeers() {
@@ -1586,10 +1597,10 @@ func (m *Member) removeDownTracks(sourceID string, keys []trackKey) {
 
 // onPeerLeft runs on every remaining member when a peer disconnects.
 func (m *Member) onPeerLeft(leftID string) {
-	if down := m.downs[leftID]; down != nil {
-		delete(m.downs, leftID)
+	delete(m.answerRefusals, leftID)
 
-		_ = down.pc.Close()
+	if down := m.downs[leftID]; down != nil {
+		m.closeDownPeer(down, "after its source left")
 	}
 
 	for _, up := range m.upstreamPeers() {
@@ -2802,10 +2813,21 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 		return !carriesNothing(transceiver)
 	})
 
+	delete(viewer.answerRefusals, dp.sourceID)
 	dp.settleOffer(viewer)
 }
 
 func (dp *DownPeer) answerRefused(first bool, viewer *Member) {
+	viewer.answerRefusals[dp.sourceID]++
+
+	if viewer.abandoned(dp.sourceID) {
+		viewer.discardDownPeer(dp)
+		viewer.failNegotiation(dp.pcID(), "negotiation-abandoned",
+			fmt.Errorf("%w %d times in a row on %s; it is no longer offered", errAnswersRefused, maxAnswerRefusals, dp.pcID()))
+
+		return
+	}
+
 	if first || dp.offerOut() {
 		viewer.replaceDownPeer(dp)
 
@@ -2814,6 +2836,10 @@ func (dp *DownPeer) answerRefused(first bool, viewer *Member) {
 
 	dp.offerDirty = true
 	dp.settleOffer(viewer)
+}
+
+func (m *Member) abandoned(sourceID string) bool {
+	return m.answerRefusals[sourceID] >= maxAnswerRefusals
 }
 
 func (dp *DownPeer) offerOut() bool {

@@ -69,3 +69,11 @@ func (m *Member) DesyncDown(sourceID string, offer webrtc.SessionDescription) er
 		return fmt.Errorf("desync down-%s: %w", sourceID, errMemberGone)
 	}
 }
+
+const MaxAnswerRefusals = maxAnswerRefusals
+
+const MsgBarrier = "barrier"
+
+func (m *Member) Barrier() {
+	m.enqueue(func() { m.send(Message{Type: MsgBarrier}) })
+}
