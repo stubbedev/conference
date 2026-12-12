@@ -97,6 +97,7 @@ const (
 // Sentinel errors surfaced to signaling clients and the API layer.
 var (
 	ErrRoomFull   = errors.New("sfu: room full")
+	errRoomClosed = errors.New("sfu: room closed")
 	ErrBadRequest = errors.New("sfu: bad request")
 	ErrForbidden  = errors.New("sfu: moderator access required")
 
@@ -247,28 +248,40 @@ func NewHub(cfg HubConfig) *Hub {
 
 // JoinRoom joins the live room, creating it if necessary.
 func (h *Hub) JoinRoom(req JoinRequest, send func(Message)) (*Member, error) {
-	h.mu.Lock()
+	room := h.liveRoom(req)
 
-	room := h.rooms[req.Slug]
-
-	if room == nil {
-		limit := req.MaxMembers
-		if limit <= 0 {
-			limit = h.cfg.MaxMembers
-		}
-
-		room = &Room{
-			slug: req.Slug, name: req.RoomName,
-			limit: limit, cfg: &h.cfg,
-			members: map[string]*Member{}, hub: h,
-			mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil,
-		}
-		h.rooms[req.Slug] = room
+	member, err := room.join(req, send)
+	if !errors.Is(err, errRoomClosed) {
+		return member, err
 	}
 
-	h.mu.Unlock()
+	h.drop(room)
 
-	return room.join(req, send)
+	return h.liveRoom(req).join(req, send)
+}
+
+func (h *Hub) liveRoom(req JoinRequest) *Room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if room := h.rooms[req.Slug]; room != nil {
+		return room
+	}
+
+	limit := req.MaxMembers
+	if limit <= 0 {
+		limit = h.cfg.MaxMembers
+	}
+
+	room := &Room{
+		slug: req.Slug, name: req.RoomName,
+		limit: limit, cfg: &h.cfg,
+		members: map[string]*Member{}, hub: h,
+		mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
+	}
+	h.rooms[req.Slug] = room
+
+	return room
 }
 
 // MemberLive reports whether id is a member currently in a call.
@@ -313,7 +326,7 @@ func (h *Hub) CloseRoom(slug string) bool {
 		return false
 	}
 
-	for _, member := range room.snapshot() {
+	for _, member := range room.shut() {
 		member.send(Message{Type: msgError, Code: "room-closed", Text: "This room was closed by the operator."})
 
 		member.Leave()
@@ -332,7 +345,7 @@ func (h *Hub) CloseAll() {
 	h.mu.Unlock()
 
 	for _, room := range rooms {
-		for _, member := range room.snapshot() {
+		for _, member := range room.shut() {
 			member.Leave()
 		}
 	}
@@ -340,8 +353,11 @@ func (h *Hub) CloseAll() {
 
 func (h *Hub) drop(room *Room) {
 	h.mu.Lock()
-	delete(h.rooms, room.slug)
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+
+	if h.rooms[room.slug] == room {
+		delete(h.rooms, room.slug)
+	}
 }
 
 // Room is a live conference. It exists only while members are present.
@@ -359,11 +375,21 @@ type Room struct {
 	translatingBy string
 
 	rembStop chan struct{}
+	closed   bool
 }
 
 func (r *Room) snapshot() []*Member {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	return slices.Collect(maps.Values(r.members))
+}
+
+func (r *Room) shut() []*Member {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.closed = true
 
 	return slices.Collect(maps.Values(r.members))
 }
@@ -418,9 +444,17 @@ func (r *Room) takeResumable(token string) *Member {
 type admission struct {
 	member        *Member
 	stale         *Member
-	others        []MemberInfo
+	peers         []*Member
 	translatingBy string
 	rembStop      <-chan struct{}
+}
+
+type departure struct {
+	member       *Member
+	remaining    []*Member
+	recorderLeft bool
+	rembStop     chan struct{}
+	emptied      bool
 }
 
 // admit adds a new member, replacing the stale member that holds the
@@ -429,6 +463,10 @@ type admission struct {
 func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.closed {
+		return admission{}, errRoomClosed
+	}
 
 	stale := r.takeResumable(req.Resume)
 
@@ -452,9 +490,11 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 		r.translatingBy = member.ID
 	}
 
-	others := make([]MemberInfo, 0, len(r.members))
-	for _, other := range r.members {
-		others = append(others, other.Info())
+	peers := slices.Collect(maps.Values(r.members))
+
+	others := make([]MemberInfo, 0, len(peers))
+	for _, peer := range peers {
+		others = append(others, peer.Info())
 	}
 
 	r.members[member.ID] = member
@@ -473,7 +513,7 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 	})
 
 	return admission{
-		member: member, stale: stale, others: others,
+		member: member, stale: stale, peers: peers,
 		translatingBy: r.translatingBy, rembStop: rembStop,
 	}, nil
 }
@@ -503,6 +543,7 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 	}
 
 	if adm.stale != nil {
+		r.depart(departure{member: adm.stale, remaining: adm.peers, recorderLeft: false, rembStop: nil, emptied: false})
 		adm.stale.Leave()
 	}
 
@@ -511,8 +552,8 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 	}
 
 	// Subscribe to every existing publisher.
-	for _, other := range adm.others {
-		sourceID := other.ID
+	for _, peer := range adm.peers {
+		sourceID := peer.ID
 
 		member.enqueue(func() { member.ensureDownPeer(sourceID) })
 	}
@@ -521,47 +562,60 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 }
 
 func (r *Room) removeMember(member *Member) {
-	r.mu.Lock()
-	delete(r.members, member.ID)
-	remaining := slices.Collect(maps.Values(r.members))
-	empty := len(r.members) == 0
-	recorderLeft := r.recorder == member.ID
+	left, removed := r.remove(member)
+	if removed {
+		r.depart(left)
+	}
+}
 
-	if recorderLeft {
+func (r *Room) remove(member *Member) (departure, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.members[member.ID] != member {
+		return departure{}, false
+	}
+
+	delete(r.members, member.ID)
+
+	left := departure{
+		member: member, remaining: slices.Collect(maps.Values(r.members)),
+		recorderLeft: r.recorder == member.ID, rembStop: nil, emptied: len(r.members) == 0,
+	}
+
+	if left.recorderLeft {
 		r.recorder = ""
 	}
 
-	var rembStop chan struct{}
-	if empty {
-		rembStop = r.rembStop
+	if left.emptied {
+		left.rembStop = r.rembStop
 		r.rembStop = nil
+		r.closed = true
 	}
 
-	r.mu.Unlock()
+	return left, true
+}
 
-	if !empty {
-		// Peers must close their downstream connection toward the
-		// departing member and stop forwarding tracks to it.
-		left := member.ID
+func (r *Room) depart(left departure) {
+	leftID := left.member.ID
 
-		for _, peer := range remaining {
-			peer.enqueue(func() { peer.onPeerLeft(left) })
-		}
+	for _, peer := range left.remaining {
+		peer.enqueue(func() { peer.onPeerLeft(leftID) })
 	}
 
-	if rembStop != nil {
-		close(rembStop)
+	if left.rembStop != nil {
+		close(left.rembStop)
 	}
 
-	if empty {
+	if left.emptied {
 		r.hub.drop(r)
 	}
 
-	if recorderLeft {
-		r.broadcast(Message{Type: msgRecording, From: member.ID, On: false})
+	if left.recorderLeft {
+		r.broadcast(Message{Type: msgRecording, From: leftID, On: false})
 	}
 
-	r.broadcast(Message{Type: msgMemberLeft, ID: member.ID})
+	r.broadcast(Message{Type: msgMemberLeft, ID: leftID})
 }
 
 // claimRecording makes id the room's single announced recorder and

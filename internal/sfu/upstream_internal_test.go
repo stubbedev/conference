@@ -21,11 +21,14 @@ func simulcastTrack(key trackKey, kind Kind) *UpTrack {
 // testRoom is a room with no engine behind it, for tests that drive its
 // members directly.
 func testRoom(slug string) *Room {
-	return &Room{
-		slug: slug, name: slug, limit: 0, hub: nil,
-		cfg: &HubConfig{Engine: nil, Relay: nil, MaxMembers: 0, Speech: nil, Translate: false},
-		mu:  sync.Mutex{}, members: map[string]*Member{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil,
+	hub := NewHub(HubConfig{Engine: nil, Relay: nil, MaxMembers: 0, Speech: nil, Translate: false})
+	room := &Room{
+		slug: slug, name: slug, limit: 0, hub: hub,
+		cfg: &hub.cfg,
+		mu:  sync.Mutex{}, members: map[string]*Member{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
 	}
+	hub.rooms[slug] = room
+	return room
 }
 
 func testJoin(slug, name string) JoinRequest {

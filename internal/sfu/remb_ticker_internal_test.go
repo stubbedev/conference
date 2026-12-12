@@ -3,22 +3,15 @@ package sfu
 import (
 	"sync"
 	"testing"
-
-	"github.com/stubbe/conference/internal/relay"
 )
 
 func TestLastLeaveRacingAJoinKeepsOneTicker(t *testing.T) {
 	t.Parallel()
 
-	creds, err := relay.NewCredentials(relay.Config{Port: 3478, TLSHost: ""})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	const rounds = 64
 
 	for round := range rounds {
-		hub := NewHub(HubConfig{Engine: nil, Relay: creds, MaxMembers: 0, Speech: nil, Translate: false})
+		hub := idleRembHub(t)
 
 		tickers := make(chan chan struct{}, rounds)
 		hub.rembTicks = func() rembTicks {
@@ -42,21 +35,32 @@ func TestLastLeaveRacingAJoinKeepsOneTicker(t *testing.T) {
 		)
 
 		race.Go(func() { room.removeMember(leaving) })
-		race.Go(func() { joining, joinErr = room.join(testJoin("race", "joining"), func(Message) {}) })
+		race.Go(func() { joining, joinErr = hub.JoinRoom(testJoin("race", "joining"), func(Message) {}) })
 		race.Wait()
 
 		if joinErr != nil {
 			t.Fatalf("round %d: join while the last member leaves: %v", round, joinErr)
 		}
 
-		room.mu.Lock()
-		members := len(room.members)
-		joined := room.members[joining.ID] == joining
-		stop := room.rembStop
-		room.mu.Unlock()
+		if joining.room != room {
+			room.mu.Lock()
+			leftStop := room.rembStop
+			room.mu.Unlock()
 
-		if members != 1 || !joined {
-			t.Fatalf("round %d: room holds %d members, joiner present %t; want only the joiner", round, members, joined)
+			if leftStop != nil {
+				t.Fatalf("round %d: the emptied room kept its REMB ticker", round)
+			}
+		}
+
+		joined := joining.room
+		joined.mu.Lock()
+		members := len(joined.members)
+		present := joined.members[joining.ID] == joining
+		stop := joined.rembStop
+		joined.mu.Unlock()
+
+		if members != 1 || !present {
+			t.Fatalf("round %d: room holds %d members, joiner present %t; want only the joiner", round, members, present)
 		}
 
 		if stop == nil {
