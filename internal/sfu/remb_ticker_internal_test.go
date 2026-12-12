@@ -43,35 +43,10 @@ func TestLastLeaveRacingAJoinKeepsOneTicker(t *testing.T) {
 		}
 
 		if joining.room != room {
-			room.mu.Lock()
-			leftStop := room.rembStop
-			room.mu.Unlock()
-
-			if leftStop != nil {
-				t.Fatalf("round %d: the emptied room kept its REMB ticker", round)
-			}
+			expectNoTicker(t, round, room)
 		}
 
-		joined := joining.room
-		joined.mu.Lock()
-		members := len(joined.members)
-		present := joined.members[joining.ID] == joining
-		stop := joined.rembStop
-		joined.mu.Unlock()
-
-		if members != 1 || !present {
-			t.Fatalf("round %d: room holds %d members, joiner present %t; want only the joiner", round, members, present)
-		}
-
-		if stop == nil {
-			t.Fatalf("round %d: the joiner's room has no REMB ticker", round)
-		}
-
-		select {
-		case <-stop:
-			t.Fatalf("round %d: the joiner's room has a stopped REMB ticker", round)
-		default:
-		}
+		expectOnlyMemberWithLiveTicker(t, round, joining)
 
 		leaving.Leave()
 		joining.Leave()
@@ -80,5 +55,42 @@ func TestLastLeaveRacingAJoinKeepsOneTicker(t *testing.T) {
 			stopped := <-tickers
 			<-stopped
 		}
+	}
+}
+
+func expectNoTicker(t *testing.T, round int, room *Room) {
+	t.Helper()
+
+	room.mu.Lock()
+	stop := room.rembStop
+	room.mu.Unlock()
+
+	if stop != nil {
+		t.Fatalf("round %d: the emptied room kept its REMB ticker", round)
+	}
+}
+
+func expectOnlyMemberWithLiveTicker(t *testing.T, round int, member *Member) {
+	t.Helper()
+
+	room := member.room
+	room.mu.Lock()
+	members := len(room.members)
+	present := room.members[member.ID] == member
+	stop := room.rembStop
+	room.mu.Unlock()
+
+	if members != 1 || !present {
+		t.Fatalf("round %d: room holds %d members, joiner present %t; want only the joiner", round, members, present)
+	}
+
+	if stop == nil {
+		t.Fatalf("round %d: the joiner's room has no REMB ticker", round)
+	}
+
+	select {
+	case <-stop:
+		t.Fatalf("round %d: the joiner's room has a stopped REMB ticker", round)
+	default:
 	}
 }

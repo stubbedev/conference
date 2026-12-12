@@ -86,7 +86,8 @@ func TestJoinFetchedBeforeTheLastLeaveIsRefused(t *testing.T) {
 
 	first.room.removeMember(first)
 
-	if _, err := fetched.join(testJoin("fetched", "late"), discard); !errors.Is(err, errRoomClosed) {
+	_, err := fetched.join(testJoin("fetched", "late"), discard)
+	if !errors.Is(err, errRoomClosed) {
 		t.Fatalf("join into the dropped room returned %v, want %v", err, errRoomClosed)
 	}
 
@@ -110,7 +111,8 @@ func TestJoinFetchedBeforeCloseRoomIsRefused(t *testing.T) {
 		t.Fatal("the live room was not closed")
 	}
 
-	if _, err := fetched.join(testJoin("operator", "late"), discard); !errors.Is(err, errRoomClosed) {
+	_, err := fetched.join(testJoin("operator", "late"), discard)
+	if !errors.Is(err, errRoomClosed) {
 		t.Fatalf("join into the operator-closed room returned %v, want %v", err, errRoomClosed)
 	}
 }
@@ -131,15 +133,15 @@ func (i *inbox) departures(id string) int {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	n := 0
+	count := 0
 
 	for _, msg := range i.messages {
 		if msg.Type == msgMemberLeft && msg.ID == id {
-			n++
+			count++
 		}
 	}
 
-	return n
+	return count
 }
 
 func TestStaleMembersLateTeardownIsANoOp(t *testing.T) {

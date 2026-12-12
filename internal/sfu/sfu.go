@@ -260,30 +260,6 @@ func (h *Hub) JoinRoom(req JoinRequest, send func(Message)) (*Member, error) {
 	return h.liveRoom(req).join(req, send)
 }
 
-func (h *Hub) liveRoom(req JoinRequest) *Room {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if room := h.rooms[req.Slug]; room != nil {
-		return room
-	}
-
-	limit := req.MaxMembers
-	if limit <= 0 {
-		limit = h.cfg.MaxMembers
-	}
-
-	room := &Room{
-		slug: req.Slug, name: req.RoomName,
-		limit: limit, cfg: &h.cfg,
-		members: map[string]*Member{}, hub: h,
-		mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
-	}
-	h.rooms[req.Slug] = room
-
-	return room
-}
-
 // MemberLive reports whether id is a member currently in a call.
 func (h *Hub) MemberLive(id string) bool {
 	h.mu.Lock()
@@ -349,6 +325,30 @@ func (h *Hub) CloseAll() {
 			member.Leave()
 		}
 	}
+}
+
+func (h *Hub) liveRoom(req JoinRequest) *Room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if room := h.rooms[req.Slug]; room != nil {
+		return room
+	}
+
+	limit := req.MaxMembers
+	if limit <= 0 {
+		limit = h.cfg.MaxMembers
+	}
+
+	room := &Room{
+		slug: req.Slug, name: req.RoomName,
+		limit: limit, cfg: &h.cfg,
+		members: map[string]*Member{}, hub: h,
+		mu: sync.Mutex{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
+	}
+	h.rooms[req.Slug] = room
+
+	return room
 }
 
 func (h *Hub) drop(room *Room) {
@@ -457,6 +457,18 @@ type departure struct {
 	emptied      bool
 }
 
+// handOverRoles gives the member that replaces stale the recording and
+// translating roles stale held.
+func (r *Room) handOverRoles(stale, member *Member) {
+	if r.recorder == stale.ID {
+		r.recorder = member.ID
+	}
+
+	if r.translatingBy == stale.ID {
+		r.translatingBy = member.ID
+	}
+}
+
 // admit adds a new member, replacing the stale member that holds the
 // request's resume token (a rejoining client) and handing it any
 // recording that member was announcing.
@@ -482,12 +494,8 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 
 	member := newMember(r, r.nextShort, req, send)
 
-	if stale != nil && r.recorder == stale.ID {
-		r.recorder = member.ID
-	}
-
-	if stale != nil && r.translatingBy == stale.ID {
-		r.translatingBy = member.ID
+	if stale != nil {
+		r.handOverRoles(stale, member)
 	}
 
 	peers := slices.Collect(maps.Values(r.members))
@@ -573,7 +581,7 @@ func (r *Room) remove(member *Member) (departure, bool) {
 	defer r.mu.Unlock()
 
 	if r.members[member.ID] != member {
-		return departure{}, false
+		return departure{member: nil, remaining: nil, recorderLeft: false, rembStop: nil, emptied: false}, false
 	}
 
 	delete(r.members, member.ID)

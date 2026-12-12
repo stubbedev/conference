@@ -28,6 +28,7 @@ func testRoom(slug string) *Room {
 		mu:  sync.Mutex{}, members: map[string]*Member{}, nextShort: 0, recorder: "", translatingBy: "", rembStop: nil, closed: false,
 	}
 	hub.rooms[slug] = room
+
 	return room
 }
 
