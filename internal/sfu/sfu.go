@@ -420,7 +420,7 @@ type admission struct {
 	stale         *Member
 	others        []MemberInfo
 	translatingBy string
-	startedEmpty  bool
+	rembStop      <-chan struct{}
 }
 
 // admit adds a new member, replacing the stale member that holds the
@@ -459,6 +459,12 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 
 	r.members[member.ID] = member
 
+	var rembStop chan struct{}
+	if r.rembStop == nil {
+		rembStop = make(chan struct{})
+		r.rembStop = rembStop
+	}
+
 	self := member.Info()
 
 	member.send(Message{
@@ -468,7 +474,7 @@ func (r *Room) admit(req JoinRequest, send func(Message)) (admission, error) {
 
 	return admission{
 		member: member, stale: stale, others: others,
-		translatingBy: r.translatingBy, startedEmpty: len(r.members) == 1,
+		translatingBy: r.translatingBy, rembStop: rembStop,
 	}, nil
 }
 
@@ -500,8 +506,8 @@ func (r *Room) join(req JoinRequest, send func(Message)) (*Member, error) {
 		adm.stale.Leave()
 	}
 
-	if adm.startedEmpty {
-		r.startRembTicker()
+	if adm.rembStop != nil {
+		r.startRembTicker(adm.rembStop)
 	}
 
 	// Subscribe to every existing publisher.
@@ -525,6 +531,12 @@ func (r *Room) removeMember(member *Member) {
 		r.recorder = ""
 	}
 
+	var rembStop chan struct{}
+	if empty {
+		rembStop = r.rembStop
+		r.rembStop = nil
+	}
+
 	r.mu.Unlock()
 
 	if !empty {
@@ -537,13 +549,11 @@ func (r *Room) removeMember(member *Member) {
 		}
 	}
 
+	if rembStop != nil {
+		close(rembStop)
+	}
+
 	if empty {
-		if r.rembStop != nil {
-			close(r.rembStop)
-
-			r.rembStop = nil
-		}
-
 		r.hub.drop(r)
 	}
 
@@ -607,20 +617,7 @@ func (r *Room) broadcastExcept(exceptID string, msg Message) {
 // feeds each the bandwidth it may use via REMB, and repeats the REMB in
 // between on the connections whose estimate it is, which a network route
 // change resets until the next REMB arrives.
-func (r *Room) startRembTicker() {
-	r.mu.Lock()
-
-	if r.rembStop != nil {
-		r.mu.Unlock()
-
-		return
-	}
-
-	stop := make(chan struct{})
-	r.rembStop = stop
-
-	r.mu.Unlock()
-
+func (r *Room) startRembTicker(stop <-chan struct{}) {
 	ticks := r.hub.rembTicks()
 
 	go func() {
