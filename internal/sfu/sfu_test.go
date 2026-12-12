@@ -720,6 +720,104 @@ func TestLateVideoTrack(t *testing.T) {
 	}
 }
 
+func refuseAnswer(t *testing.T, viewer *testPeer, offer sfu.Message, answerSDP string) {
+	t.Helper()
+
+	viewer.member.Handle(sfu.Message{Type: "answer", PC: offer.PC, SDP: answerSDP})
+
+	refusal := viewer.next(t, "error")
+	if refusal.Code != "srd" || refusal.PC != offer.PC {
+		t.Fatalf("a bad answer on %q got %q on %q, want srd on %q", offer.PC, refusal.Code, refusal.PC, offer.PC)
+	}
+}
+
+func audioCall(t *testing.T) (*sfu.Engine, *testPeer, *testPeer) {
+	t.Helper()
+
+	engine, closeEngine, err := sfu.NewLoopbackEngine()
+	if err != nil {
+		t.Fatalf("engine: %v", err)
+	}
+
+	t.Cleanup(closeEngine)
+
+	hub := newTestHub(t, engine)
+
+	publisher := newTestPeer(t, hub, engine, "alice", false)
+	audioTrack := publishAudioOnly(t, publisher)
+
+	go pumpMedia(audioTrack)
+
+	return engine, publisher, newTestPeer(t, hub, engine, "bob", false)
+}
+
+func expectRTP(t *testing.T, track *webrtc.TrackRemote) {
+	t.Helper()
+
+	err := track.SetReadDeadline(time.Now().Add(readTimeout))
+	if err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+
+	_, _, err = track.ReadRTP()
+	if err != nil {
+		t.Fatalf("no RTP on %s track: %v", track.Kind(), err)
+	}
+}
+
+func wantVideo(video, _ *webrtc.TrackRemote) bool { return video != nil }
+
+func wantAudio(_, audio *webrtc.TrackRemote) bool { return audio != nil }
+
+func TestAnswerFailingAfterItEndedTheRoundLetsANewTrackBeOffered(t *testing.T) {
+	t.Parallel()
+
+	const noMediaAnswer = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+
+	engine, publisher, viewer := audioCall(t)
+
+	kinds := make(chan *webrtc.TrackRemote, 4)
+
+	_, _, peerConn := subscribeLoop(t, viewer, engine, nil, kinds, wantAudio, "audio track")
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	refuseAnswer(t, viewer, viewer.next(t, msgOffer), noMediaAnswer)
+
+	lateTrack := addAudioTrack(t, publisher)
+
+	go pumpMedia(lateTrack)
+
+	video, _, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantVideo, "video track offered after a failed answer")
+
+	expectRTP(t, video)
+}
+
+func TestUnparsableAnswerLeavesTheOfferOpenForAValidOne(t *testing.T) {
+	t.Parallel()
+
+	engine, publisher, viewer := audioCall(t)
+
+	offer := viewer.next(t, msgOffer)
+
+	refuseAnswer(t, viewer, offer, "not a session description")
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	kinds := make(chan *webrtc.TrackRemote, 4)
+	peerConn := viewerPC(t, viewer, engine, nil, offer, kinds)
+
+	onDownOffer(t, viewer, peerConn, offer)
+
+	video, _, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantVideo, "video track offered once the open offer was answered")
+
+	expectRTP(t, video)
+}
+
 func TestModerationSetsLanguage(t *testing.T) {
 	t.Parallel()
 

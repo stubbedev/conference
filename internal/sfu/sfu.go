@@ -2450,13 +2450,12 @@ type DownPeer struct {
 	sends    map[trackKey]*downSend
 	ice      iceStash
 
-	// offerPending is true while an offer is out awaiting the viewer's
-	// answer; offerDirty records that tracks changed in the meantime.
-	// WebRTC forbids a second SetLocalDescription(offer) before the
-	// pending one is answered, and dropping the later offer would strand
-	// the new tracks forever, so renegotiation is deferred to applyAnswer.
-	offerPending bool
-	offerDirty   bool
+	// offerDirty records that tracks changed while an offer was out
+	// awaiting the viewer's answer. pion forbids a second
+	// SetLocalDescription(offer) before the pending one is answered, and
+	// dropping the later offer would strand the new tracks forever, so
+	// renegotiation is deferred to applyAnswer.
+	offerDirty bool
 
 	// transport is the connection's one media transport, known from its
 	// first sender on.
@@ -2479,11 +2478,10 @@ func newDownPeer(sourceID string, connection *webrtc.PeerConnection) *DownPeer {
 		pc:           connection,
 		sends:        map[trackKey]*downSend{},
 		ice:          newICEStash(),
-		offerPending: false,
-		offerDirty:   false,
-		transport:    nil,
-		offeredIdle:  nil,
-		idle:         nil,
+		offerDirty:  false,
+		transport:   nil,
+		offeredIdle: nil,
+		idle:        nil,
 	}
 }
 
@@ -2703,7 +2701,7 @@ func sdpFingerprint(sdp string) string {
 
 // negotiate sends a fresh offer describing everything currently in sends.
 func (dp *DownPeer) negotiate(viewer *Member) {
-	if dp.offerPending {
+	if dp.offerOut() {
 		dp.offerDirty = true
 
 		return
@@ -2738,7 +2736,6 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 		}
 	}
 
-	dp.offerPending = true
 	dp.offeredIdle = dp.idleSections()
 
 	sdp := dp.pc.LocalDescription().SDP
@@ -2755,6 +2752,10 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 	if err != nil {
 		viewer.failNegotiation(dp.pcID(), "srd", err)
 
+		if !dp.offerOut() {
+			dp.settleOffer(viewer)
+		}
+
 		return
 	}
 
@@ -2763,16 +2764,22 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 		viewer.fail("ice-down", flushErr)
 	}
 
-	dp.offerPending = false
-
 	// A section the answered offer left idle may have been given a track
 	// since, if it was idle before that offer too.
 	dp.idle = slices.DeleteFunc(dp.offeredIdle, func(transceiver *webrtc.RTPTransceiver) bool {
 		return !carriesNothing(transceiver)
 	})
+
+	dp.settleOffer(viewer)
+}
+
+func (dp *DownPeer) offerOut() bool {
+	return dp.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer
+}
+
+func (dp *DownPeer) settleOffer(viewer *Member) {
 	dp.offeredIdle = nil
 
-	// Tracks added while the previous offer was in flight renegotiate now.
 	if dp.offerDirty {
 		dp.offerDirty = false
 		dp.negotiate(viewer)
