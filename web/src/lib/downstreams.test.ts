@@ -48,63 +48,113 @@ test('a downstream connection is named for its source and back', () => {
   assert.equal(sourceOf(downstreamId('bo')), 'bo')
 })
 
-test('one connection is opened per source, on its first offer', () => {
+function offer(downs: Downstreams<FakeDown>, sourceId: string): Promise<FakeConnection> {
+  let offered: FakeConnection | undefined
+  return downs
+    .offered(sourceId, ({ pc }) => {
+      offered = pc
+      pc.answer()
+      downs.flush(sourceId)
+      return Promise.resolve()
+    })
+    .then(() => {
+      assert.ok(offered, `the offer from ${sourceId} reached no connection`)
+      return offered
+    })
+}
+
+test('one connection is opened per source, on its first offer', async () => {
   const { downs, opened } = registry()
-  const first = downs.offered('bo')
-  assert.equal(downs.offered('bo'), first)
+  const first = await offer(downs, 'bo')
+  assert.equal(await offer(downs, 'bo'), first)
   assert.deepEqual(opened, ['bo'])
   assert.deepEqual([...downs].map(([sourceId]) => sourceId), ['bo'])
 })
 
-test('candidates wait for the offer and reach the connection once it is applied', () => {
+test('candidates wait for the offer and reach the connection once it is applied', async () => {
   const { downs } = registry()
-  downs.candidate('bo', candidate('early'))
-  const { pc } = downs.offered('bo')
-  pc.answer()
-  downs.flush('bo')
-  downs.candidate('bo', candidate('late'))
+  void downs.candidate('bo', candidate('early'))
+  const pc = await offer(downs, 'bo')
+  await downs.candidate('bo', candidate('late'))
   assert.deepEqual(pc.added, ['early', 'late'])
 })
 
-test('a closed connection is replaced by a fresh one on the next offer, which gets only its own candidates', () => {
+test('a closed connection is replaced by a fresh one on the next offer, which gets only its own candidates', async () => {
   const { downs, opened, closed } = registry()
-  downs.candidate('bo', candidate('before the first offer'))
-  const stale = downs.offered('bo').pc
-  downs.candidate('bo', candidate('still queued for the stale connection'))
+  const stale = await offer(downs, 'bo')
 
-  downs.close('bo')
+  await downs.close('bo')
   assert.deepEqual(closed, [stale.serial])
   assert.equal(downs.get('bo'), undefined)
 
-  downs.candidate('bo', candidate('for the fresh connection'))
-  const fresh = downs.offered('bo').pc
+  await downs.candidate('bo', candidate('for the fresh connection'))
+  const fresh = await offer(downs, 'bo')
   assert.notEqual(fresh, stale)
   assert.deepEqual(opened, ['bo', 'bo'])
-
-  fresh.answer()
-  downs.flush('bo')
   assert.deepEqual(fresh.added, ['for the fresh connection'])
   assert.deepEqual(stale.added, [])
 })
 
-test('closing a source with no connection forgets what was queued for it', () => {
-  const { downs, closed } = registry()
-  downs.candidate('bo', candidate('from a source that left'))
-  downs.close('bo')
+test('an offer, close, fresh offer and its candidate for one source are handled strictly in order', async () => {
+  const { downs, opened, closed } = registry()
+  const steps: string[] = []
+  let release = (): void => assert.fail('the first offer never started')
+  const applying = new Promise<void>((resolve) => {
+    release = resolve
+  })
+
+  const first = downs.offered('bo', async ({ pc }) => {
+    steps.push(`answering ${pc.serial}`)
+    await applying
+    pc.answer()
+    steps.push(`answered ${pc.serial}`)
+  })
+  const closing = downs.close('bo').then(() => void steps.push(`closed ${closed.join()}`))
+  const fresh = offer(downs, 'bo')
+  const late = downs.candidate('bo', candidate('for the fresh connection'))
+  const other = offer(downs, 'cy')
+
+  await other
+  assert.deepEqual(steps, ['answering 1'])
   assert.deepEqual(closed, [])
 
-  const { pc } = downs.offered('bo')
-  pc.answer()
-  downs.flush('bo')
+  release()
+  await Promise.all([first, closing, late])
+  const freshPC = await fresh
+  assert.deepEqual(steps, ['answering 1', 'answered 1', 'closed 1'])
+  assert.deepEqual(opened, ['bo', 'cy', 'bo'])
+  assert.equal(downs.get('bo')?.pc, freshPC)
+  assert.deepEqual(freshPC.added, ['for the fresh connection'])
+})
+
+test('a failed offer does not hold up what follows for its source', async () => {
+  const { downs, closed } = registry()
+  const failing = downs.offered('bo', () => Promise.reject(new Error('unanswerable')))
+  const closing = downs.close('bo')
+  await assert.rejects(failing, /unanswerable/)
+  await closing
+  assert.deepEqual(closed, [1])
+})
+
+test('closing a source with no connection forgets what was queued for it', async () => {
+  const { downs, closed } = registry()
+  void downs.candidate('bo', candidate('from a source that left'))
+  await downs.close('bo')
+  assert.deepEqual(closed, [])
+
+  const pc = await offer(downs, 'bo')
   assert.deepEqual(pc.added, [])
 })
 
-test('closing every connection closes each once', () => {
-  const { downs, closed } = registry()
-  const bo = downs.offered('bo').pc.serial
-  const cy = downs.offered('cy').pc.serial
+test('closing every connection closes each once and drops what was still to come', async () => {
+  const { downs, opened, closed } = registry()
+  const bo = (await offer(downs, 'bo')).serial
+  const cy = (await offer(downs, 'cy')).serial
+  const late = downs.offered('dy', () => Promise.reject(new Error('an offer answered after every connection closed')))
   downs.closeAll()
   downs.closeAll()
+  await late
   assert.deepEqual(closed, [bo, cy])
+  assert.deepEqual(opened, ['bo', 'cy'])
   assert.deepEqual([...downs], [])
 })

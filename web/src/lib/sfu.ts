@@ -988,11 +988,13 @@ export class RoomClient {
         })
         return
       }
-      case 'offer':
-        await this.handleDownOffer(sourceOf(msg.pc), msg.sdp, msg.tracks)
+      case 'offer': {
+        const sourceId = sourceOf(msg.pc)
+        await this.downs.offered(sourceId, (down) => this.answerDownOffer(sourceId, down, msg.sdp, msg.tracks))
         return
+      }
       case 'close':
-        this.downs.close(sourceOf(msg.pc))
+        await this.downs.close(sourceOf(msg.pc))
         return
       case 'ice':
         this.handleIce(msg.pc, msg.candidate)
@@ -1094,7 +1096,7 @@ export class RoomClient {
     }
     if (this.memberLangs.delete(id)) this.elect()
     const known = this.members.delete(id)
-    this.downs.close(id)
+    void this.downs.close(id)
     if (known) this.emit('member-gone', { id })
     return known
   }
@@ -1139,8 +1141,7 @@ export class RoomClient {
     }
   }
 
-  private async handleDownOffer(sourceId: string, sdp: string, tracks: readonly AnnouncedTrack[]): Promise<void> {
-    const down = this.downs.offered(sourceId)
+  private async answerDownOffer(sourceId: string, down: Downstream, sdp: string, tracks: readonly AnnouncedTrack[]): Promise<void> {
     const { pc } = down
 
     const { kinds, refused } = announcedKinds(tracks)
@@ -1164,7 +1165,7 @@ export class RoomClient {
 
   private handleIce(id: UpstreamId | DownstreamId, candidate: RTCIceCandidateInit): void {
     if (!isUpstreamId(id)) {
-      this.downs.candidate(sourceOf(id), candidate)
+      void this.downs.candidate(sourceOf(id), candidate)
       return
     }
     const pc = this.ups.get(id)?.pc
