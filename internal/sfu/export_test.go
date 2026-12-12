@@ -1,6 +1,8 @@
 package sfu
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -52,3 +54,18 @@ func NewHubWithRembTicks(cfg HubConfig) (*Hub, RembTicks) {
 }
 
 const MaxCaptionCiphertext = maxCaptionCiphertext
+
+var errMemberGone = errors.New("member gone")
+
+func (m *Member) DesyncDown(sourceID string, offer webrtc.SessionDescription) error {
+	result := make(chan error, 1)
+
+	m.enqueue(func() { result <- m.downs[sourceID].pc.SetRemoteDescription(offer) })
+
+	select {
+	case err := <-result:
+		return err
+	case <-m.done:
+		return fmt.Errorf("desync down-%s: %w", sourceID, errMemberGone)
+	}
+}

@@ -1535,11 +1535,16 @@ func (m *Member) ensureDownConnection(sourceID string) *DownPeer {
 }
 
 func (m *Member) replaceDownPeer(down *DownPeer) {
+	m.discardDownPeer(down)
+	m.ensureDownPeer(down.sourceID)
+}
+
+func (m *Member) discardDownPeer(down *DownPeer) {
 	delete(m.downs, down.sourceID)
 
 	closeErr := down.pc.Close()
 	if closeErr != nil {
-		m.fail("pc-close", fmt.Errorf("sfu: close %s to replace it: %w", down.pcID(), closeErr))
+		m.fail("pc-close", fmt.Errorf("sfu: close %s to discard it: %w", down.pcID(), closeErr))
 	}
 
 	if source := m.room.member(down.sourceID); source != nil {
@@ -1549,7 +1554,6 @@ func (m *Member) replaceDownPeer(down *DownPeer) {
 	}
 
 	m.send(Message{Type: msgClose, PC: down.pcID()})
-	m.ensureDownPeer(down.sourceID)
 }
 
 // removeDownTracks stops forwarding upstream tracks of sourceID to this
@@ -2492,10 +2496,10 @@ type DownPeer struct {
 
 func newDownPeer(sourceID string, connection *webrtc.PeerConnection) *DownPeer {
 	return &DownPeer{
-		sourceID:     sourceID,
-		pc:           connection,
-		sends:        map[trackKey]*downSend{},
-		ice:          newICEStash(),
+		sourceID:    sourceID,
+		pc:          connection,
+		sends:       map[trackKey]*downSend{},
+		ice:         newICEStash(),
 		offerDirty:  false,
 		transport:   nil,
 		offeredIdle: nil,
@@ -2727,14 +2731,14 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 
 	offer, err := dp.pc.CreateOffer(nil)
 	if err != nil {
-		viewer.failNegotiation(dp.pcID(), "offer", err)
+		dp.offerFailed("offer", err, viewer)
 
 		return
 	}
 
 	err = dp.pc.SetLocalDescription(offer)
 	if err != nil {
-		viewer.failNegotiation(dp.pcID(), "sld", err)
+		dp.offerFailed("sld", err, viewer)
 
 		return
 	}
@@ -2761,6 +2765,18 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 	log.Printf("sfu: offer %s viewer=%.6s source=%.6s [%s]", viewer.room.slug, viewer.ID, dp.sourceID, sdpFingerprint(sdp))
 
 	viewer.send(Message{Type: msgOffer, PC: dp.pcID(), SDP: sdp, Tracks: tracks})
+}
+
+func (dp *DownPeer) offerFailed(code string, err error, viewer *Member) {
+	viewer.failNegotiation(dp.pcID(), code, err)
+
+	if dp.pc.CurrentRemoteDescription() == nil {
+		viewer.discardDownPeer(dp)
+
+		return
+	}
+
+	viewer.replaceDownPeer(dp)
 }
 
 func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
@@ -2790,13 +2806,14 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 }
 
 func (dp *DownPeer) answerRefused(first bool, viewer *Member) {
-	switch {
-	case dp.offerOut():
-	case first:
+	if first || dp.offerOut() {
 		viewer.replaceDownPeer(dp)
-	default:
-		dp.settleOffer(viewer)
+
+		return
 	}
+
+	dp.offerDirty = true
+	dp.settleOffer(viewer)
 }
 
 func (dp *DownPeer) offerOut() bool {

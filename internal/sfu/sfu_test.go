@@ -732,9 +732,15 @@ func refuseAnswer(t *testing.T, viewer *testPeer, offer sfu.Message, answerSDP s
 
 	viewer.member.Handle(sfu.Message{Type: "answer", PC: offer.PC, SDP: answerSDP})
 
+	expectRefusal(t, viewer, "srd", offer.PC)
+}
+
+func expectRefusal(t *testing.T, viewer *testPeer, code, pcID string) {
+	t.Helper()
+
 	refusal := viewer.next(t, "error")
-	if refusal.Code != "srd" || refusal.PC != offer.PC {
-		t.Fatalf("a bad answer on %q got %q on %q, want srd on %q", offer.PC, refusal.Code, refusal.PC, offer.PC)
+	if refusal.Code != code || refusal.PC != pcID {
+		t.Fatalf("refused with %q on %q, want %q on %q", refusal.Code, refusal.PC, code, pcID)
 	}
 }
 
@@ -812,30 +818,35 @@ func sdpLines(sdp, prefix string) []string {
 	return slices.DeleteFunc(strings.Split(sdp, "\r\n"), func(line string) bool { return !strings.HasPrefix(line, prefix) })
 }
 
-func TestHalfAppliedFirstAnswerReplacesTheDownConnection(t *testing.T) {
-	t.Parallel()
+const iceUfrag = "a=ice-ufrag:"
 
-	const iceUfrag = "a=ice-ufrag:"
+func withoutICEUfrag(answer string) string { return withoutLines(answer, iceUfrag) }
 
-	engine, _, viewer := audioCall(t)
+func unparsable(string) string { return "not a session description" }
 
-	offer := viewer.next(t, msgOffer)
-	stale := viewerPC(t, viewer, engine, nil, offer, make(chan *webrtc.TrackRemote, 4))
-
-	refuseAnswer(t, viewer, offer, withoutLines(answerDownOffer(t, viewer, stale, offer), iceUfrag))
+func expectDownReplaced(
+	t *testing.T,
+	viewer *testPeer,
+	engine *sfu.Engine,
+	stale *webrtc.PeerConnection,
+	pcID string,
+	done func(video, audio *webrtc.TrackRemote) bool,
+) *webrtc.TrackRemote {
+	t.Helper()
 
 	closed := viewer.next(t, "close")
-	if closed.PC != offer.PC {
-		t.Fatalf("closed %q after its first answer was refused, want %q", closed.PC, offer.PC)
+	if closed.PC != pcID {
+		t.Fatalf("closed %q, want %q", closed.PC, pcID)
 	}
 
 	fresh := viewer.next(t, msgOffer)
-	if fresh.PC != offer.PC {
-		t.Fatalf("the fresh offer is on %q, want %q", fresh.PC, offer.PC)
+	if fresh.PC != pcID {
+		t.Fatalf("the fresh offer is on %q, want %q", fresh.PC, pcID)
 	}
 
-	if slices.Equal(sdpLines(fresh.SDP, iceUfrag), sdpLines(offer.SDP, iceUfrag)) {
-		t.Fatalf("the fresh offer carries the refused connection's ICE credentials %v", sdpLines(offer.SDP, iceUfrag))
+	staleUfrags := sdpLines(stale.RemoteDescription().SDP, iceUfrag)
+	if slices.Equal(sdpLines(fresh.SDP, iceUfrag), staleUfrags) {
+		t.Fatalf("the fresh offer carries the replaced connection's ICE credentials %v", staleUfrags)
 	}
 
 	err := stale.Close()
@@ -848,32 +859,93 @@ func TestHalfAppliedFirstAnswerReplacesTheDownConnection(t *testing.T) {
 
 	onDownOffer(t, viewer, peerConn, fresh)
 
-	_, audio, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantAudio, "audio on the connection that replaced the refused one")
+	video, audio, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, done, "media on the connection that replaced the refused one")
+	if video != nil {
+		return video
+	}
 
-	expectRTP(t, audio)
+	return audio
 }
 
-func TestUnparsableAnswerLeavesTheOfferOpenForAValidOne(t *testing.T) {
+func TestRefusedFirstAnswerReplacesTheDownConnection(t *testing.T) {
+	t.Parallel()
+
+	for _, refusal := range []struct {
+		name   string
+		mangle func(string) string
+	}{
+		{name: "half-applied", mangle: withoutICEUfrag},
+		{name: "unparsable", mangle: unparsable},
+	} {
+		t.Run(refusal.name, func(t *testing.T) {
+			t.Parallel()
+
+			engine, _, viewer := audioCall(t)
+
+			offer := viewer.next(t, msgOffer)
+			stale := viewerPC(t, viewer, engine, nil, offer, make(chan *webrtc.TrackRemote, 4))
+
+			refuseAnswer(t, viewer, offer, refusal.mangle(answerDownOffer(t, viewer, stale, offer)))
+
+			expectRTP(t, expectDownReplaced(t, viewer, engine, stale, offer.PC, wantAudio))
+		})
+	}
+}
+
+func TestUnparsableRenegotiationAnswerReplacesTheDownConnection(t *testing.T) {
 	t.Parallel()
 
 	engine, publisher, viewer := audioCall(t)
 
-	offer := viewer.next(t, msgOffer)
-
-	refuseAnswer(t, viewer, offer, "not a session description")
+	_, _, stale := subscribeLoop(t, viewer, engine, nil, make(chan *webrtc.TrackRemote, 4), wantAudio, "audio track")
 
 	videoTrack := addVideoTrack(t, publisher)
 
 	go pumpMedia(videoTrack)
 
-	kinds := make(chan *webrtc.TrackRemote, 4)
-	peerConn := viewerPC(t, viewer, engine, nil, offer, kinds)
+	offer := viewer.next(t, msgOffer)
 
-	onDownOffer(t, viewer, peerConn, offer)
+	refuseAnswer(t, viewer, offer, unparsable(answerDownOffer(t, viewer, stale, offer)))
 
-	video, _, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantVideo, "video track offered once the open offer was answered")
+	expectRTP(t, expectDownReplaced(t, viewer, engine, stale, offer.PC, wantVideo))
+}
 
-	expectRTP(t, video)
+func TestFailedLocalOfferReplacesTheDownConnection(t *testing.T) {
+	t.Parallel()
+
+	engine, publisher, viewer := audioCall(t)
+
+	_, _, stale := subscribeLoop(t, viewer, engine, nil, make(chan *webrtc.TrackRemote, 4), wantAudio, "audio track")
+
+	foreign, err := engine.NewDownstreamPeerConnection()
+	if err != nil {
+		t.Fatalf("foreign pc: %v", err)
+	}
+
+	t.Cleanup(func() { _ = foreign.Close() })
+
+	_, err = foreign.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	if err != nil {
+		t.Fatalf("foreign transceiver: %v", err)
+	}
+
+	foreignOffer, err := foreign.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("foreign offer: %v", err)
+	}
+
+	err = viewer.member.DesyncDown(publisher.member.ID, foreignOffer)
+	if err != nil {
+		t.Fatalf("desync the down connection: %v", err)
+	}
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	expectRefusal(t, viewer, "sld", downID(publisher))
+
+	expectRTP(t, expectDownReplaced(t, viewer, engine, stale, downID(publisher), wantVideo))
 }
 
 func TestModerationSetsLanguage(t *testing.T) {
@@ -1624,4 +1696,54 @@ func expectResumedWelcome(t *testing.T, rejoined *testPeer, oldToken string) {
 	if welcome.Resume == "" || welcome.Resume == oldToken {
 		t.Fatalf("rejoined welcome resume token %q, want a fresh one", welcome.Resume)
 	}
+}
+
+func expectFlowing(t *testing.T, track *webrtc.TrackRemote, window time.Duration) {
+	t.Helper()
+
+	start := time.Now()
+
+	err := track.SetReadDeadline(start.Add(window))
+	if err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+
+	last := start
+
+	for {
+		_, _, readErr := track.ReadRTP()
+		if readErr != nil {
+			break
+		}
+
+		last = time.Now()
+	}
+
+	if last.Sub(start) < window*3/4 {
+		t.Fatalf("%s RTP stopped %v into a %v window", track.Kind(), last.Sub(start), window)
+	}
+}
+
+func TestHalfAppliedRenegotiationAnswerKeepsMediaAndOffersAgain(t *testing.T) {
+	t.Parallel()
+
+	engine, publisher, viewer := audioCall(t)
+
+	kinds := make(chan *webrtc.TrackRemote, 4)
+
+	_, audio, peerConn := subscribeLoop(t, viewer, engine, nil, kinds, wantAudio, "audio track")
+
+	videoTrack := addVideoTrack(t, publisher)
+
+	go pumpMedia(videoTrack)
+
+	offer := viewer.next(t, msgOffer)
+
+	refuseAnswer(t, viewer, offer, withoutICEUfrag(answerDownOffer(t, viewer, peerConn, offer)))
+
+	expectFlowing(t, audio, 2*time.Second)
+
+	video, _, _ := subscribeLoop(t, viewer, engine, peerConn, kinds, wantVideo, "video offered again after a half-applied answer")
+
+	expectRTP(t, video)
 }
