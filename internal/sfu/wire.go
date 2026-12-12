@@ -45,6 +45,7 @@ type memberStateMessage struct {
 
 type errorMessage struct {
 	Type MessageType `json:"type"`
+	PC   *string     `json:"pc"`
 	Code string      `json:"code"`
 	Text string      `json:"text"`
 }
@@ -151,7 +152,7 @@ func (msg Message) shaped() (any, error) { //nolint:cyclop // one flat case per 
 	case msgMemberState:
 		return memberStateMessage{Type: msg.Type, ID: msg.ID, Mic: msg.Mic, Cam: msg.Cam, Sharing: msg.Sharing}, nil
 	case msgError:
-		return errorMessage{Type: msg.Type, Code: msg.Code, Text: msg.Text}, nil
+		return errorMessage{Type: msg.Type, PC: failedConnection(msg.PC), Code: msg.Code, Text: msg.Text}, nil
 	case msgRecording, msgTranslating:
 		return switchedMessage{Type: msg.Type, From: msg.From, On: msg.On}, nil
 	case msgLayers:
@@ -185,4 +186,12 @@ func (msg Message) shaped() (any, error) { //nolint:cyclop // one flat case per 
 	default:
 		return nil, fmt.Errorf("%w: %q", errNotServerMessage, msg.Type)
 	}
+}
+
+func failedConnection(pcID string) *string {
+	if pcID == "" {
+		return nil
+	}
+
+	return &pcID
 }

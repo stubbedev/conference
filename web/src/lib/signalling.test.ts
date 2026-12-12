@@ -28,7 +28,7 @@ test('every message the server writes is read as it was written', () => {
 })
 
 test('the client reads exactly the shapes the server writes', () => {
-  const server = written.map(shapeOf).sort()
+  const server = [...new Set(written.map(shapeOf))].sort()
   const client = SERVER_MESSAGE_SHAPES.map(({ type, fields }) => shape(type, fields)).sort()
   assert.deepEqual(client, server)
 })
@@ -37,6 +37,11 @@ test('a message missing a field the server always writes is refused, naming the 
   assert.equal(refusal({ type: 'member-joined', id: 'cy', short: 3, replaces: '' }), 'its name is not a non-empty string')
   assert.equal(refusal({ type: 'translating', from: 'anna' }), 'its on is not a boolean')
   assert.equal(refusal({ ...joined, short: -1 }), 'its short is not a whole number')
+})
+
+test('an error names the connection whose negotiation it ended, or none', () => {
+  assert.equal(refusal({ type: 'error', pc: 'sideways', code: 'srd', text: 'sfu: bad request' }), 'its pc is not a connection')
+  assert.equal(refusal({ type: 'error', code: 'srd', text: 'sfu: bad request' }), 'its pc is not a connection')
 })
 
 test('a nested field is named by its path', () => {

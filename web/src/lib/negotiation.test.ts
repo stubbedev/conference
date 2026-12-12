@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { AnswerTimeout, Negotiation } from './negotiation.ts'
+import { AnswerTimeout, Negotiation, OfferRefused } from './negotiation.ts'
 
 const LONG_MS = 60_000
 
@@ -88,4 +88,27 @@ test('an offer that cannot be made fails and frees the next one', async () => {
   await turn()
   await negotiation.answered(async () => {})
   await second
+})
+
+test('an offer the server refuses fails at once with the reason, and frees the next one', async () => {
+  const negotiation = new Negotiation('up-screen', LONG_MS)
+  const sent: number[] = []
+  const first = negotiation.offer(async () => void sent.push(1))
+  const second = negotiation.offer(async () => void sent.push(2))
+  await turn()
+  negotiation.refused('srd', 'sfu: bad request')
+  await assert.rejects(
+    first,
+    (err: unknown) =>
+      err instanceof OfferRefused && err.message === 'The server refused the offer on up-screen (srd): sfu: bad request',
+  )
+  await turn()
+  assert.deepEqual(sent, [1, 2])
+  await negotiation.answered(async () => {})
+  await second
+})
+
+test('a refusal nobody offered for is refused', () => {
+  const negotiation = new Negotiation('up', LONG_MS)
+  assert.throws(() => negotiation.refused('srd', 'sfu: bad request'), /refused an offer on up with no offer waiting: sfu: bad request \(srd\)/)
 })

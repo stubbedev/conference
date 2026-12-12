@@ -36,6 +36,7 @@ func serverMessages() []Message {
 		{Type: msgMemberLeft, ID: "cy"},
 		{Type: msgMemberState, ID: "bo", Mic: true, Cam: false, Sharing: true},
 		{Type: msgError, Code: "record-busy", Text: ErrRecordingActive.Error()},
+		{Type: msgError, PC: UpstreamScreen.PCID(), Code: "srd", Text: ErrBadRequest.Error()},
 		{Type: msgRecording, From: "bo", On: true},
 		{Type: msgTranslating, From: anna, On: false},
 		{Type: msgLayers, PC: UpstreamMedia.PCID(), Mid: "1", Active: []bool{true, false, true}},

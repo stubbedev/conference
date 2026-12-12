@@ -467,6 +467,7 @@ export class RoomClient {
           clearTimeout(timeout)
           reject(new JoinError(msg.code, msg.text))
           this.emit('error', { code: msg.code, text: msg.text })
+          if (msg.pc !== null && isUpstreamId(msg.pc)) this.ups.get(msg.pc)?.negotiation.refused(msg.code, msg.text)
           return
         }
         void this.receive(msg)

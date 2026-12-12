@@ -7,6 +7,13 @@ export class AnswerTimeout extends Error {
   }
 }
 
+export class OfferRefused extends Error {
+  constructor(what: string, code: string, text: string) {
+    super(`The server refused the offer on ${what} (${code}): ${text}`)
+    this.name = 'OfferRefused'
+  }
+}
+
 interface Waiting {
   resolve: () => void
   reject: (err: unknown) => void
@@ -41,6 +48,14 @@ export class Negotiation {
     } catch (err) {
       waiting.reject(err)
     }
+  }
+
+  refused(code: string, text: string): void {
+    const waiting = this.waiting
+    if (!waiting) throw new Error(`The server refused an offer on ${this.what} with no offer waiting: ${text} (${code}).`)
+
+    this.waiting = null
+    waiting.reject(new OfferRefused(this.what, code, text))
   }
 
   close(): void {

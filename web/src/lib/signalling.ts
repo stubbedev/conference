@@ -121,7 +121,7 @@ const VARIANTS = [
   variant('member-joined', { id: label, short: count, name: label, replaces: text }),
   variant('member-left', { id: label }),
   variant('member-state', { id: label, mic: flag, cam: flag, sharing: flag }),
-  variant('error', { code: label, text: label }),
+  variant('error', { pc: nullable(connection), code: label, text: label }),
   variant('recording', { from: label, on: flag }),
   variant('translating', { from: label, on: flag }),
   variant('layers', { pc: upstream, mid: label, active: layers }),

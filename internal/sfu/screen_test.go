@@ -568,17 +568,49 @@ func TestOfferMustNameItsConnection(t *testing.T) {
 
 	publisher := newTestPeer(t, newTestHub(t, engine), engine, "alice", false)
 
-	for _, offer := range []sfu.Message{
-		{Type: msgOffer, PC: "", SDP: unparsedSDP},
-		{Type: msgOffer, PC: "up-camera", SDP: unparsedSDP},
-		{Type: msgOffer, PC: sfu.UpstreamMedia.PCID(), SDP: unparsedSDP, Tracks: []sfu.TrackInfo{{Mid: "0", Kind: sfu.KindScreen}}},
-		{Type: msgOffer, PC: sfu.UpstreamScreen.PCID(), SDP: unparsedSDP, Tracks: []sfu.TrackInfo{{Mid: "0", Kind: sfu.KindCamera}}},
-		{Type: msgOffer, PC: sfu.UpstreamMedia.PCID(), SDP: unparsedSDP, Tracks: []sfu.TrackInfo{{Mid: "0", Kind: "hologram"}}},
-	} {
-		publisher.member.Handle(offer)
+	media, screen := sfu.UpstreamMedia.PCID(), sfu.UpstreamScreen.PCID()
 
-		if msg := publisher.next(t, "error"); msg.Code != "bad-offer" {
-			t.Fatalf("offer on %q with %+v answered %q, want bad-offer", offer.PC, offer.Tracks, msg.Code)
+	for _, refused := range []struct {
+		pc        string
+		tracks    []sfu.TrackInfo
+		refusedOn string
+	}{
+		{pc: "", tracks: nil, refusedOn: ""},
+		{pc: "up-camera", tracks: nil, refusedOn: ""},
+		{pc: media, tracks: []sfu.TrackInfo{{Mid: "0", Kind: sfu.KindScreen}}, refusedOn: media},
+		{pc: screen, tracks: []sfu.TrackInfo{{Mid: "0", Kind: sfu.KindCamera}}, refusedOn: screen},
+		{pc: media, tracks: []sfu.TrackInfo{{Mid: "0", Kind: "hologram"}}, refusedOn: media},
+	} {
+		publisher.member.Handle(sfu.Message{Type: msgOffer, PC: refused.pc, SDP: unparsedSDP, Tracks: refused.tracks})
+
+		msg := publisher.next(t, "error")
+		if msg.Code != "bad-offer" || msg.PC != refused.refusedOn {
+			t.Fatalf("offer on %q with %+v answered %q on %q, want bad-offer on %q",
+				refused.pc, refused.tracks, msg.Code, msg.PC, refused.refusedOn)
 		}
+	}
+}
+
+// TestUnappliedOfferNamesItsConnection checks that an offer the server
+// cannot apply is refused naming the connection it was made on, so the
+// client fails that offer instead of waiting for an answer.
+func TestUnappliedOfferNamesItsConnection(t *testing.T) {
+	t.Parallel()
+
+	engine, closeEngine, err := sfu.NewLoopbackEngine()
+	if err != nil {
+		t.Fatalf("engine: %v", err)
+	}
+
+	defer closeEngine()
+
+	publisher := newTestPeer(t, newTestHub(t, engine), engine, "alice", false)
+
+	publisher.member.Handle(sfu.Message{Type: msgOffer, PC: sfu.UpstreamScreen.PCID(), SDP: "not a session description"})
+
+	msg := publisher.next(t, "error")
+	if msg.Code != "srd" || msg.PC != sfu.UpstreamScreen.PCID() {
+		t.Fatalf("an unparsable offer on %q answered %q on %q, want srd on %q",
+			sfu.UpstreamScreen.PCID(), msg.Code, msg.PC, sfu.UpstreamScreen.PCID())
 	}
 }

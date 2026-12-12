@@ -211,7 +211,8 @@ type Message struct {
 	Target string `json:"target"`
 	Action string `json:"action"`
 
-	// error
+	// error (PC, when set, names the connection whose negotiation the
+	// error ended)
 	Code string `json:"code"`
 	Text string `json:"text"`
 }
@@ -1059,6 +1060,11 @@ func (m *Member) fail(code string, err error) {
 	m.send(Message{Type: msgError, Code: code, Text: err.Error()})
 }
 
+func (m *Member) failNegotiation(pcID string, code string, err error) {
+	log.Printf("room %s member %s: %s on %s: %v", m.room.slug, m.ID, code, pcID, err)
+	m.send(Message{Type: msgError, PC: pcID, Code: code, Text: err.Error()})
+}
+
 func (m *Member) apply(msg Message) { //nolint:cyclop // one flat case per signaling message type.
 	switch msg.Type {
 	case msgOffer:
@@ -1250,13 +1256,13 @@ func (m *Member) handleUpOffer(msg Message) {
 
 	for _, info := range msg.Tracks {
 		if !info.Kind.known() {
-			m.fail("bad-offer", fmt.Errorf("%w: a track of unknown kind %q offered on %s", ErrBadRequest, info.Kind, which))
+			m.failNegotiation(which.PCID(), "bad-offer", fmt.Errorf("%w: a track of unknown kind %q offered on %s", ErrBadRequest, info.Kind, which))
 
 			return
 		}
 
 		if !which.carries(info.Kind) {
-			m.fail("bad-offer", fmt.Errorf("%w: a %q track offered on %s", ErrBadRequest, info.Kind, which))
+			m.failNegotiation(which.PCID(), "bad-offer", fmt.Errorf("%w: a %q track offered on %s", ErrBadRequest, info.Kind, which))
 
 			return
 		}
@@ -1314,7 +1320,7 @@ func (m *Member) ensureUpPeer(which Upstream) *UpPeer {
 
 	connection, err := m.room.cfg.Engine.NewUpstreamPeerConnection(which)
 	if err != nil {
-		m.fail("pc-create", err)
+		m.failNegotiation(which.PCID(), "pc-create", err)
 
 		return nil
 	}
@@ -1368,7 +1374,7 @@ func (m *Member) answerUp(upPeer *UpPeer, msg Message) {
 
 	err := upPeer.pc.SetRemoteDescription(offer)
 	if err != nil {
-		m.fail("srd", err)
+		m.failNegotiation(upPeer.which.PCID(), "srd", err)
 
 		return
 	}
@@ -1382,14 +1388,14 @@ func (m *Member) answerUp(upPeer *UpPeer, msg Message) {
 
 	answer, err := upPeer.pc.CreateAnswer(nil)
 	if err != nil {
-		m.fail("answer", err)
+		m.failNegotiation(upPeer.which.PCID(), "answer", err)
 
 		return
 	}
 
 	err = upPeer.pc.SetLocalDescription(answer)
 	if err != nil {
-		m.fail("sld", err)
+		m.failNegotiation(upPeer.which.PCID(), "sld", err)
 
 		return
 	}
@@ -2705,14 +2711,14 @@ func (dp *DownPeer) negotiate(viewer *Member) {
 
 	offer, err := dp.pc.CreateOffer(nil)
 	if err != nil {
-		viewer.fail("offer", err)
+		viewer.failNegotiation(dp.pcID(), "offer", err)
 
 		return
 	}
 
 	err = dp.pc.SetLocalDescription(offer)
 	if err != nil {
-		viewer.fail("sld", err)
+		viewer.failNegotiation(dp.pcID(), "sld", err)
 
 		return
 	}
@@ -2747,7 +2753,7 @@ func (dp *DownPeer) applyAnswer(sdp string, viewer *Member) {
 
 	err := dp.pc.SetRemoteDescription(answer)
 	if err != nil {
-		viewer.fail("srd", err)
+		viewer.failNegotiation(dp.pcID(), "srd", err)
 
 		return
 	}
