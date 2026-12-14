@@ -30,8 +30,9 @@ const (
 	heardGerman  = "hallo"
 )
 
-// recordingVoice is a voice engine that remembers whether each request
-// carried an own-voice reference, and can fail the cloned ones.
+// recordingVoice is a voice engine that remembers the own-voice reference
+// each request carried, nil for the stock voice, and can fail the cloned
+// ones.
 type recordingVoice struct {
 	stubEngines
 
@@ -39,12 +40,12 @@ type recordingVoice struct {
 	// unconverted fails own-voice requests the way a failed conversion does.
 	unconverted bool
 	mu          sync.Mutex
-	calls       []bool
+	calls       []*reference
 }
 
 func (r *recordingVoice) speak(_ context.Context, _ string, _ language, _ voiceChoice, own *reference) (speech, error) {
 	r.mu.Lock()
-	r.calls = append(r.calls, own != nil)
+	r.calls = append(r.calls, own)
 	r.mu.Unlock()
 
 	if own != nil && r.failCloned {
@@ -58,11 +59,47 @@ func (r *recordingVoice) speak(_ context.Context, _ string, _ language, _ voiceC
 	return speech{pcm: []byte{0, 0}, rate: vad.Rate, converting: 0}, nil
 }
 
+// seen tells, for every request so far, whether it carried a recording.
 func (r *recordingVoice) seen() []bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return slices.Clone(r.calls)
+	cloned := make([]bool, len(r.calls))
+	for i, own := range r.calls {
+		cloned[i] = own != nil
+	}
+
+	return cloned
+}
+
+func recordingEngines(transcribe func(context.Context, language) (string, error)) *recordingVoice {
+	return &recordingVoice{
+		transcribeFn: transcribe, translateFn: echoTranslations,
+		failCloned: false, unconverted: false, mu: sync.Mutex{}, calls: nil,
+	}
+}
+
+// spokenWith has the speaker, who chose their own voice, say a German
+// sentence, and returns the recording each voice request for it carried.
+func spokenWith(t *testing.T, opened *session, engines *recordingVoice) []*reference {
+	t.Helper()
+
+	engines.mu.Lock()
+	before := len(engines.calls)
+	engines.mu.Unlock()
+
+	opened.sentence(t.Context(), opened.speaker, sentence(t, opened, voiceOwn, 1), line{seq: 0, text: heardGerman})
+
+	engines.mu.Lock()
+	defer engines.mu.Unlock()
+
+	return slices.Clone(engines.calls[before:])
+}
+
+// stockOnly reports whether every request was for the stock voice, and
+// there was at least one.
+func stockOnly(refs []*reference) bool {
+	return len(refs) > 0 && !slices.ContainsFunc(refs, func(own *reference) bool { return own != nil })
 }
 
 func newOwnVoiceSession(t *testing.T, cloning string, engines speechEngines) (*session, *outbox) {
@@ -276,26 +313,33 @@ func noticeOf(code string) func(any) bool {
 func TestRecordedVoiceIsUsedFromTheFirstSentence(t *testing.T) {
 	t.Parallel()
 
-	opened, out := newOwnVoiceSession(t, "true", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	engines := recordingEngines(echoTranscripts)
+	opened, out := newOwnVoiceSession(t, cloningOn, engines)
 
 	sendSample(t, opened, 8)
 	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceReady))
 
-	own := opened.ownVoice(opened.speaker, sentence(t, opened, voiceOwn, 1))
-	if own == nil || own.text != "said in sv" {
-		t.Fatalf("first sentence spoke with %+v, want the recorded sample and its transcript", own)
+	refs := spokenWith(t, opened, engines)
+	if len(refs) != 1 || refs[0] == nil || refs[0].text != "said in sv" {
+		t.Fatalf("the voice engine was asked with %+v, want the recorded sample and its transcript", refs)
 	}
 }
 
 func TestALongRecordingIsKeptShortEnoughForEveryVoiceEngine(t *testing.T) {
 	t.Parallel()
 
-	opened, out := newOwnVoiceSession(t, "true", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	engines := recordingEngines(echoTranscripts)
+	opened, out := newOwnVoiceSession(t, cloningOn, engines)
 
 	sendSample(t, opened, 16)
 	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceReady))
 
-	samples, rate, err := wav.Decode(opened.speaker.prepared.Load().wav)
+	refs := spokenWith(t, opened, engines)
+	if len(refs) != 1 || refs[0] == nil {
+		t.Fatalf("the voice engine was asked with %+v, want the recorded sample", refs)
+	}
+
+	samples, rate, err := wav.Decode(refs[0].wav)
 	if err != nil {
 		t.Fatalf("read the kept recording: %v", err)
 	}
@@ -308,21 +352,22 @@ func TestALongRecordingIsKeptShortEnoughForEveryVoiceEngine(t *testing.T) {
 func TestRecordedVoiceTooShortOrSilent(t *testing.T) {
 	t.Parallel()
 
-	short, out := newOwnVoiceSession(t, "true", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	shortEngines := recordingEngines(echoTranscripts)
+	short, out := newOwnVoiceSession(t, cloningOn, shortEngines)
 	sendSample(t, short, 3)
 	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceRejected))
 
-	silent, quiet := newOwnVoiceSession(t, "true", stubEngines{
-		transcribeFn: func(context.Context, language) (string, error) { return "", nil },
-		translateFn:  echoTranslations,
-	})
+	silentEngines := recordingEngines(func(context.Context, language) (string, error) { return "", nil })
+	silent, quiet := newOwnVoiceSession(t, cloningOn, silentEngines)
 	sendSample(t, silent, 8)
 	quiet.waitFor(t, noticeOf(wire.NoticeOwnVoiceRejected))
 
-	for _, opened := range []*session{short, silent} {
-		if opened.speaker.prepared.Load() != nil {
-			t.Fatal("a rejected sample was kept")
-		}
+	if refs := spokenWith(t, short, shortEngines); !stockOnly(refs) {
+		t.Fatalf("spoke with a recording that was too short: %+v", refs)
+	}
+
+	if refs := spokenWith(t, silent, silentEngines); !stockOnly(refs) {
+		t.Fatalf("spoke with a recording that held no speech: %+v", refs)
 	}
 }
 
@@ -341,11 +386,22 @@ func TestRecordedVoiceInAnUnknownLanguageIsSaidToBeSo(t *testing.T) {
 func TestRecordedVoiceNeedsCloningAndItsOwnSpeaker(t *testing.T) {
 	t.Parallel()
 
-	without, out := newOwnVoiceSession(t, "", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	engines := recordingEngines(echoTranscripts)
+	without, out := newOwnVoiceSession(t, "", engines)
 	sendSample(t, without, 8)
 
-	if without.speaker.prepared.Load() != nil || len(out.snapshot()) != 0 || without.speaker.incoming != nil {
-		t.Fatalf("kept or answered a sample without VOICE_CLONING: %+v", out.snapshot())
+	if len(out.snapshot()) != 0 {
+		t.Fatalf("answered a sample without VOICE_CLONING: %+v", out.snapshot())
+	}
+
+	if refs := spokenWith(t, without, engines); !stockOnly(refs) {
+		t.Fatalf("spoke with a recording without VOICE_CLONING: %+v", refs)
+	}
+
+	// Not even held while it arrives: the docs promise a server without
+	// cloning never keeps a recording.
+	if without.speaker.incoming != nil {
+		t.Fatal("held a sample's audio without VOICE_CLONING")
 	}
 
 	opened, _ := newOwnVoiceSession(t, "true", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
@@ -364,7 +420,8 @@ func TestRecordedVoiceNeedsCloningAndItsOwnSpeaker(t *testing.T) {
 func TestForgetVoiceDropsEverything(t *testing.T) {
 	t.Parallel()
 
-	opened, out := newOwnVoiceSession(t, "true", stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	engines := recordingEngines(echoTranscripts)
+	opened, out := newOwnVoiceSession(t, cloningOn, engines)
 
 	sendSample(t, opened, 8)
 	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceReady))
@@ -374,12 +431,14 @@ func TestForgetVoiceDropsEverything(t *testing.T) {
 		t.Fatalf("forget: %v", err)
 	}
 
-	if opened.speaker.prepared.Load() != nil || opened.speaker.incoming != nil {
-		t.Fatal("the voice survived forget-voice")
+	if refs := spokenWith(t, opened, engines); !stockOnly(refs) {
+		t.Fatalf("still spoke in the forgotten voice: %+v", refs)
 	}
 
-	if own := opened.ownVoice(opened.speaker, sentence(t, opened, voiceOwn, 1)); own != nil {
-		t.Fatal("still spoke in the forgotten voice")
+	// Dropped from memory, not only unused: the docs promise the service
+	// forgets it at once.
+	if opened.speaker.prepared.Load() != nil || opened.speaker.incoming != nil {
+		t.Fatal("the voice survived forget-voice in memory")
 	}
 
 	err = opened.forgetVoice(sam)
