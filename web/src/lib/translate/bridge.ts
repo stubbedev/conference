@@ -20,15 +20,16 @@ import { afterEnd, CONNECT_TIMEOUT_MS, RECONNECT_DELAY_MS, type Ended } from '@/
 import { PROVIDES_NOTHING, type LangPrefs, type RoomMessage, type TranslatorStatus } from '@/lib/translate/types'
 import type { Translator, TranslatorEvents } from '@/lib/translate/translator'
 import { VoicePlayer } from '@/lib/translate/voice'
+import { SentenceLag } from '@/lib/translate/voice-lag'
 import { packAudio, parseSpeechMessage, parseVoice } from '@/lib/translate/wire'
 
 const SPEECH_SERVICE = 'the speech service'
 // How long start() waits for the token the server sends on its own before asking.
 const TOKEN_GRACE_MS = 1_500
-// A translated voice queued further behind than this is skipped (its
-// subtitle still shows), so a voice engine that can't keep up doesn't
-// build an ever growing delay. Far beyond what a talkative speaker
-// queues with a normal voice engine.
+// A translated sentence whose voice would start further behind than this
+// is skipped whole (its subtitle still shows), so a voice engine that
+// can't keep up doesn't build an ever growing delay. Far beyond what a
+// talkative speaker queues with a normal voice engine.
 const MAX_VOICE_LAG_S = 10
 // A recorded voice sample goes out in frames well under the stream's message limit.
 const SAMPLE_FRAME = 8_000
@@ -40,6 +41,8 @@ export class ServerTranslator implements Translator {
   private capture: MicCapture
   private playbackContext: AudioContext | null = null
   private player: VoicePlayer | null = null
+  /** Which sentences arriving in pieces are skipped; numbered anew with every session, as the player is. */
+  private lag = new SentenceLag(MAX_VOICE_LAG_S)
   /** The languages this member's last sentence went out in as a voice. */
   private voiced = new Set<string>()
   /** The speaker's own voice, recorded before the call, and whether this connection has it. */
@@ -147,6 +150,7 @@ export class ServerTranslator implements Translator {
     this.capture.stop()
     // The tracks belonged to the old connection; the next client publishes afresh.
     this.player = this.playbackContext ? new VoicePlayer(this.playbackContext, this.publishTrack) : null
+    this.lag = new SentenceLag(MAX_VOICE_LAG_S)
     this.voiced.clear()
     this.client = null
   }
@@ -357,10 +361,9 @@ export class ServerTranslator implements Translator {
       return
     }
     if (voice.pcm.length === 0) return
-    if (player.backlog(voice.lang) > MAX_VOICE_LAG_S) {
-      this.setStatus({ droppedVoices: this.status.droppedVoices + 1 })
-      return
-    }
+    const verdict = this.lag.judge(voice.lang, voice.segId, player.backlog(voice.lang))
+    if (verdict === 'skip-sentence') this.setStatus({ droppedVoices: this.status.droppedVoices + 1 })
+    if (verdict !== 'play') return
 
     player.play(voice.lang, voice.pcm, voice.rate)
     if (this.voiced.has(voice.lang)) return

@@ -30,6 +30,8 @@ export function packAudio(header: AudioHeader, pcm: ArrayBuffer): ArrayBuffer {
 
 /** A sentence of this member's speech, spoken in another language. */
 export interface Voice {
+  /** The sentence it is a piece of: a long one is voiced in several. */
+  segId: string
   lang: string
   rate: number
   pcm: Float32Array
@@ -55,14 +57,15 @@ export function parseVoice(frame: ArrayBuffer): Voice | Refused {
   if ('refused' in header) return { refused: 'its header is not JSON' }
   if (typeof header.value !== 'object' || header.value === null) return { refused: 'its header is not an object' }
 
-  const { lang, rate } = header.value as Record<string, unknown>
+  const { segId, lang, rate } = header.value as Record<string, unknown>
   if (!isLabel(lang)) return noLabel('lang')
   if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return { refused: 'its rate is not a positive number' }
+  if (!isLabel(segId)) return noLabel('segId')
 
   const samples = new Int16Array(frame.slice(samplesAt))
   const pcm = new Float32Array(samples.length)
   for (let i = 0; i < samples.length; i++) pcm[i] = samples[i] / 0x8000
-  return { lang, rate, pcm }
+  return { segId, lang, rate, pcm }
 }
 
 /** Why a sentence has no voice in a language, by the code of the service's notice. */

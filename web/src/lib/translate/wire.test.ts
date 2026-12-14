@@ -33,7 +33,7 @@ test('microphone audio is framed as the speech service unpacks it', () => {
 
 test('a frame of translated voice is read into its language, rate and samples', () => {
   const voice = parseVoice(frame({ speaker: 'anna', segId: 'anna-3', lang: 'en', rate: 16000 }, [0x4000, -0x8000]))
-  assert.deepEqual(voice, { lang: 'en', rate: 16000, pcm: new Float32Array([0.5, -1]) })
+  assert.deepEqual(voice, { segId: 'anna-3', lang: 'en', rate: 16000, pcm: new Float32Array([0.5, -1]) })
 })
 
 test('a voice frame that is cut short or mislabelled is refused, not played', () => {
@@ -43,6 +43,7 @@ test('a voice frame that is cut short or mislabelled is refused, not played', ()
   assert.match(refused(parseVoice(frame('en', [1]))), /header is not an object/)
   for (const lang of [undefined, '', 7, 'x'.repeat(LABEL_MAX + 1)]) assert.match(refused(parseVoice(frame({ lang, rate: 16000 }, [1]))), /its lang is not a name/)
   for (const rate of [undefined, '16000', 0, -1]) assert.match(refused(parseVoice(frame({ lang: 'en', rate }, [1]))), /rate is not a positive number/)
+  for (const segId of [undefined, '', 3]) assert.match(refused(parseVoice(frame({ segId, lang: 'en', rate: 16000 }, [1]))), /its segId is not a name/)
 
   const notJSON = new Uint8Array([0, 1, 0x7b, 0, 0])
   assert.match(refused(parseVoice(notJSON.buffer)), /header is not JSON/)
