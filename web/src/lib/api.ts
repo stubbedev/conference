@@ -34,6 +34,8 @@ export interface TranslationConfig {
   external: boolean
   /** A speaker can be heard in their own voice, cloned during the call; only then is it offered. */
   ownVoice?: boolean
+  /** The recording a speaker makes for their own voice reaches a service outside the server's network. */
+  ownVoiceExternal: boolean
 }
 
 export interface RoomInfo {

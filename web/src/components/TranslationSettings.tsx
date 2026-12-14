@@ -97,7 +97,7 @@ export function TranslationSettings({ config, prefs, onChange, prominent, ownVoi
           </p>
         )}
         {chooseVoice && prefs.voiceChoice === 'own' && config.ownVoice && ownVoice && (
-          <OwnVoiceRecorder lang={prefs.lang} {...ownVoice} />
+          <OwnVoiceRecorder lang={prefs.lang} external={config.ownVoiceExternal} {...ownVoice} />
         )}
         <div className="flex items-center justify-between gap-3">
           <Label htmlFor="translated-voice" className="text-xs text-muted-foreground">

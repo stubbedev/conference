@@ -140,9 +140,16 @@ never cloned from what they say in the call, only from a recording they
 made on purpose; it is the speaker's own action that turns it on.
 
 **The speaker allows the server.** Making the voice happens on this
-meeting's server, so the recording leaves the end-to-end encryption the
-call itself has. Recording therefore stays off until the speaker switches
-on **Make my voice on this meeting's server**, which says exactly that.
+meeting's server and its speech engines, so the recording leaves the
+end-to-end encryption the call itself has. It goes to the transcription
+engine, and to the voice engine (cloning) or the conversion engine, never
+to the translation engine. Recording therefore stays off until the speaker
+switches on **Make my voice on this meeting's server**, which says exactly
+that. When one of those engines is outside this network (see
+`INTERNAL_DOMAINS`), the switch reads **Make my voice with an outside
+service** instead, and the text under it says that how long that service
+keeps the recording is up to it; the server itself forgets the recording
+when the speaker leaves the call or deletes it.
 The choice is the speaker's, per device; the host can't make it for
 them, and listeners are never asked to record. Switching it off later
 stops the recording being sent (and makes the service forget it), and

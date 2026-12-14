@@ -31,6 +31,7 @@ const TRANSLATION_CHECKING: TranslationConfig = {
   mode: 'server',
   languages: [],
   external: false,
+  ownVoiceExternal: false,
 }
 function translationUnknown(err: unknown): TranslationConfig {
   return {
@@ -39,6 +40,7 @@ function translationUnknown(err: unknown): TranslationConfig {
     mode: 'server',
     languages: [],
     external: false,
+    ownVoiceExternal: false,
   }
 }
 

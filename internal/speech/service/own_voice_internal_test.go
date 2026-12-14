@@ -24,6 +24,7 @@ import (
 
 const (
 	envCloning   = "VOICE_CLONING"
+	cloningOn    = "true"
 	modelConvert = "chatterbox-vc"
 	sampleText   = "hej du"
 	heardGerman  = "hallo"
@@ -226,7 +227,7 @@ func TestOwnVoiceStatus(t *testing.T) {
 		t.Fatalf("without cloning: %+v", status)
 	}
 
-	cloning := load(t, map[string]string{envEngines: enginesFake, envCloning: "true"})
+	cloning := load(t, map[string]string{envEngines: enginesFake, envCloning: cloningOn})
 	if status := cloning.Status(); !status.OwnVoice {
 		t.Fatalf("with cloning: %+v", status)
 	}
@@ -574,7 +575,7 @@ func TestConversionSettings(t *testing.T) {
 	for name, values := range map[string]map[string]string{
 		"address only": {envConvertURL: "http://voice.lan/v1"},
 		"model only":   {envConvertModel: "vc"},
-		"and cloning":  {envConvertURL: "http://voice.lan/v1", envConvertModel: "vc", envCloning: "true"},
+		"and cloning":  {envConvertURL: "http://voice.lan/v1", envConvertModel: "vc", envCloning: cloningOn},
 	} {
 		_, err := FromEnv(func(key string) string { return values[key] })
 		if err == nil {

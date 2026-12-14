@@ -30,12 +30,15 @@ export interface OwnVoiceControls {
 
 interface OwnVoiceRecorderProps extends OwnVoiceControls {
   lang: string
+  /** The recording reaches a speech service outside the server's network. */
+  external: boolean
 }
 
 // Recording the speaker's own voice, before or during the call; their
 // translated voice is cloned from it.
 export function OwnVoiceRecorder({
   lang,
+  external,
   sample,
   remember,
   micTrack,
@@ -86,13 +89,16 @@ export function OwnVoiceRecorder({
     <div className="flex flex-col gap-2 rounded-md border p-2.5">
       <div className="flex items-center justify-between gap-3">
         <Label htmlFor="server-voice" className="text-xs">
-          Make my voice on this meeting's server
+          {external ? 'Make my voice with an outside service' : "Make my voice on this meeting's server"}
         </Label>
         <Switch id="server-voice" checked={serverConsent} onCheckedChange={onServerConsent} />
       </div>
       <p className="text-xs text-muted-foreground">
-        Your recording is sent to this meeting's server, which makes your voice from it so everyone can hear it. Unlike
-        the call itself, it is not end-to-end encrypted. The server keeps it only while you're in the call.
+        {external
+          ? "Your recording is sent to this meeting's server and to a speech service outside its network, which make your voice from it so everyone can hear it."
+          : "Your recording is sent to this meeting's server and the speech services on its network, which make your voice from it so everyone can hear it."}{' '}
+        Unlike the call itself, it is not end-to-end encrypted. This server forgets it when you leave the call or delete
+        it{external ? '; how long the outside service keeps it is up to that service.' : '.'}
       </p>
       {recording ? (
         <>

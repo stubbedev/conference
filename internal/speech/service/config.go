@@ -204,6 +204,19 @@ func (s Settings) ready() bool {
 	return s.transcription.ready() && s.translation.ready() && s.voice.ready()
 }
 
+// ownVoiceExternal reports whether a speaker's recording reaches a
+// service outside this network: the transcription engine transcribes it,
+// and a cloning voice engine or the conversion engine makes the voice
+// from it. The translation engine never gets it.
+func (s Settings) ownVoiceExternal() bool {
+	if !s.ownVoice() {
+		return false
+	}
+
+	return s.transcription.external || (s.voiceCloning && s.voice.external) ||
+		(s.conversion != nil && s.conversion.external)
+}
+
 func (s Settings) external() bool {
 	if s.runtime == runInBrowser {
 		return false

@@ -9,14 +9,15 @@ import (
 // nothing is what a speech service reports before it is set up.
 func nothing() service.Status {
 	return service.Status{
-		Available: false,
-		Reason:    "",
-		Mode:      "",
-		Fake:      false,
-		Models:    nil,
-		Languages: nil,
-		External:  false,
-		OwnVoice:  false,
+		Available:        false,
+		Reason:           "",
+		Mode:             "",
+		Fake:             false,
+		Models:           nil,
+		Languages:        nil,
+		External:         false,
+		OwnVoice:         false,
+		OwnVoiceExternal: false,
 	}
 }
 
