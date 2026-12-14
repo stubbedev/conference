@@ -157,7 +157,7 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 		failCloned: false, unconverted: false, mu: sync.Mutex{}, calls: nil,
 	}
 	opened, out := newOwnVoiceSession(t, "", engines)
-	opened.setVoiceTargets([]string{})
+	opened.voiceOnly(nil)
 
 	english := mustLanguage(t, opened.settings, "en")
 	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
@@ -168,11 +168,11 @@ func TestVoiceOnlyWhereSomeoneListens(t *testing.T) {
 		t.Fatalf("spoke %d times with nobody listening to a voice", len(calls))
 	}
 
-	opened.setVoiceTargets(nil)
+	opened.voiceEveryTarget()
 	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
 
 	if calls := engines.seen(); len(calls) != 1 {
-		t.Fatalf("without voiceTargets every target is spoken; got %d calls", len(calls))
+		t.Fatalf("from a page without voice targets every target is spoken; got %d calls", len(calls))
 	}
 }
 

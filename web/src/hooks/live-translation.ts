@@ -31,6 +31,7 @@ const TRANSLATION_CHECKING: TranslationConfig = {
   mode: 'server',
   languages: [],
   external: false,
+  ownVoice: false,
   ownVoiceExternal: false,
 }
 function translationUnknown(err: unknown): TranslationConfig {
@@ -40,6 +41,7 @@ function translationUnknown(err: unknown): TranslationConfig {
     mode: 'server',
     languages: [],
     external: false,
+    ownVoice: false,
     ownVoiceExternal: false,
   }
 }
@@ -151,7 +153,7 @@ export function useLiveTranslation(
   }, [translation, langPrefs, setLangPrefs])
 
   useEffect(() => {
-    translatorRef.current?.setOwnVoiceSample?.(ownVoiceSample)
+    translatorRef.current?.setOwnVoiceSample(ownVoiceSample)
   }, [ownVoiceSample])
 
   const handleRoomCaption = useCallback(
@@ -215,7 +217,7 @@ export function useLiveTranslation(
 
       translatorRef.current = translator
       translator.attach(client)
-      translator.setOwnVoiceSample?.(ownVoiceSampleRef.current)
+      translator.setOwnVoiceSample(ownVoiceSampleRef.current)
       translator.start(localMicTrack(localStreamRef.current))
     },
     [translation, langPrefsRef, localStreamRef, ownVoiceSampleRef, handleRoomCaption, stopTranslation],

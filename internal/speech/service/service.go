@@ -319,7 +319,12 @@ func handle(connCtx, ctx context.Context, conn *websocket.Conn, current *session
 	switch message.Type {
 	case wire.TypeHello:
 		log.Printf("targets: %s", strings.Join(current.setTargets(message.Targets), ","))
-		current.setVoiceTargets(message.VoiceTargets)
+
+		if message.VoiceTargets == nil {
+			current.voiceEveryTarget()
+		} else {
+			current.voiceOnly(*message.VoiceTargets)
+		}
 
 		return write(connCtx, conn, wire.Command{Type: wire.TypeReady, Targets: nil, VoiceTargets: nil, Speaker: "", Lang: ""})
 	case wire.TypeEnd:

@@ -66,14 +66,16 @@ type VoiceHeader struct {
 
 // Command is a client's text message: hello with its target languages,
 // end when a speaker's stream stops, or voice-sample after a recorded
-// voice sample. VoiceTargets, when present, are
-// the targets someone wants to hear a translated voice in; without it
-// every target gets one.
+// voice sample.
 type Command struct {
-	Type         string   `json:"type"`
-	Targets      []string `json:"targets,omitempty"`
-	VoiceTargets []string `json:"voiceTargets,omitempty"`
-	Speaker      string   `json:"speaker,omitempty"`
+	Type    string   `json:"type"`
+	Targets []string `json:"targets,omitempty"`
+	// VoiceTargets are the targets someone wants to hear a translated
+	// voice in, possibly none. It is nil only for a page from before
+	// voice targets, which sends none, and whose listeners still get a
+	// voice in every target.
+	VoiceTargets *[]string `json:"voiceTargets,omitempty"`
+	Speaker      string    `json:"speaker,omitempty"`
 	// Lang is the language a voice sample is spoken in.
 	Lang string `json:"lang,omitempty"`
 }

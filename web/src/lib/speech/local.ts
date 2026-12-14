@@ -146,6 +146,10 @@ export class LocalTranslator implements Translator {
     void this.prepare().catch((error: unknown) => this.fail(error))
   }
 
+  // Every browser speaks in the voice its server chose for each language:
+  // a recorded voice never leaves this device, and nothing here uses it.
+  setOwnVoiceSample(): void {}
+
   setLocalMic(track: MediaStreamTrack | null): void {
     this.capture.setTrack(track)
   }

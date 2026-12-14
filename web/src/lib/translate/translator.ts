@@ -37,5 +37,5 @@ export interface Translator {
   /** Stops translating this member's speech. */
   stop(): Promise<void>
   /** The speaker's recorded own voice, for a runtime that makes voices from it; null to forget it. */
-  setOwnVoiceSample?(sample: OwnVoiceSample | null): void
+  setOwnVoiceSample(sample: OwnVoiceSample | null): void
 }

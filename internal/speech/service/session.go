@@ -117,7 +117,7 @@ func (s *speaker) forgetSample() {
 }
 
 // voiceTargets are the languages someone wants a translated voice in;
-// all means every target, for clients that don't say.
+// all means every target, for a page from before voice targets.
 type voiceTargets struct {
 	all   bool
 	codes []string
@@ -200,10 +200,16 @@ func (s *session) setTargets(codes []string) []string {
 	return accepted
 }
 
-// setVoiceTargets narrows the translated voices to these languages; nil
-// means every target.
-func (s *session) setVoiceTargets(codes []string) {
-	s.voices.Store(&voiceTargets{all: codes == nil, codes: slices.Clone(codes)})
+// voiceOnly narrows the translated voices to these languages, possibly
+// none.
+func (s *session) voiceOnly(codes []string) {
+	s.voices.Store(&voiceTargets{all: false, codes: slices.Clone(codes)})
+}
+
+// voiceEveryTarget gives every target a translated voice, for a page from
+// before voice targets, which doesn't say.
+func (s *session) voiceEveryTarget() {
+	s.voices.Store(&voiceTargets{all: true, codes: nil})
 }
 
 func (s *session) wantsVoice(code string) bool {
