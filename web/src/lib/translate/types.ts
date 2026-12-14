@@ -140,6 +140,17 @@ export interface TranslatorStatus {
   droppedVoices: number
 }
 
+/** Where every translator starts: claiming, with nothing counted yet. */
+export const CLAIMING: Readonly<TranslatorStatus> = {
+  state: 'claiming',
+  detail: '',
+  sameLanguage: false,
+  failedTranslations: 0,
+  loading: null,
+  ownVoice: 'off',
+  droppedVoices: 0,
+}
+
 /** A member id, a segment id or a language code: a name, never prose. */
 export const LABEL_MAX = 128
 

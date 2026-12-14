@@ -17,7 +17,7 @@ import { serverSocketURL, type RoomClient } from '@/lib/sfu'
 import { MicCapture } from '@/lib/translate/capture'
 import type { OwnVoiceSample } from '@/lib/translate/own-voice'
 import { afterEnd, CONNECT_TIMEOUT_MS, RECONNECT_DELAY_MS, type Ended } from '@/lib/translate/speech-link'
-import { PROVIDES_NOTHING, type LangPrefs, type RoomMessage, type TranslatorStatus } from '@/lib/translate/types'
+import { CLAIMING, PROVIDES_NOTHING, type LangPrefs, type RoomMessage, type TranslatorStatus } from '@/lib/translate/types'
 import type { Translator, TranslatorEvents } from '@/lib/translate/translator'
 import { VoicePlayer } from '@/lib/translate/voice'
 import { SentenceLag } from '@/lib/translate/voice-lag'
@@ -51,15 +51,7 @@ export class ServerTranslator implements Translator {
   private failures = 0
   private asking: ReturnType<typeof setTimeout> | null = null
   private deadline: ReturnType<typeof setTimeout> | null = null
-  private status: TranslatorStatus = {
-    state: 'claiming',
-    detail: '',
-    sameLanguage: false,
-    failedTranslations: 0,
-    loading: null,
-    ownVoice: 'off',
-    droppedVoices: 0,
-  }
+  private status: TranslatorStatus = CLAIMING
   private selfPrefs: LangPrefs
   private stopped = false
   private readonly events: TranslatorEvents
