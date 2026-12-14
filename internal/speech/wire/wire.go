@@ -33,6 +33,9 @@ const (
 	// NoticeOwnVoiceRejected: a recorded voice sample was too short or
 	// held no speech; the stock voice speaks.
 	NoticeOwnVoiceRejected = "own-voice-rejected"
+	// NoticeOwnVoiceLanguage: a recorded voice sample is in a language
+	// this service doesn't speak; the stock voice speaks.
+	NoticeOwnVoiceLanguage = "own-voice-language"
 	NoticeVoiceFailed      = "voice-failed"
 )
 

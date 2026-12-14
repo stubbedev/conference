@@ -242,7 +242,12 @@ func TestOwnVoiceStatus(t *testing.T) {
 func sendSample(t *testing.T, opened *session, seconds int) {
 	t.Helper()
 
-	const lang = "sv"
+	sendSampleIn(t, opened, "sv", seconds)
+}
+
+// sendSampleIn sends a recorded voice sample in lang of this many seconds.
+func sendSampleIn(t *testing.T, opened *session, lang string, seconds int) {
+	t.Helper()
 
 	header := wire.AudioHeader{Speaker: anna, Lang: lang, Voice: string(voiceOwn), Sample: true}
 	audio := make([]int16, seconds*vad.Rate)
@@ -318,6 +323,18 @@ func TestRecordedVoiceTooShortOrSilent(t *testing.T) {
 		if opened.speaker.prepared.Load() != nil {
 			t.Fatal("a rejected sample was kept")
 		}
+	}
+}
+
+func TestRecordedVoiceInAnUnknownLanguageIsSaidToBeSo(t *testing.T) {
+	t.Parallel()
+
+	opened, out := newOwnVoiceSession(t, cloningOn, stubEngines{transcribeFn: echoTranscripts, translateFn: echoTranslations})
+	sendSampleIn(t, opened, "xx", 8)
+	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceLanguage))
+
+	if slices.ContainsFunc(out.snapshot(), noticeOf(wire.NoticeOwnVoiceRejected)) {
+		t.Fatal("told the speaker an 8 s recording was too short or silent, when only its language is unknown")
 	}
 }
 

@@ -44,6 +44,9 @@ function ownVoiceLabel(status: TranslatorStatus, recorded: boolean, serverConsen
   if (!serverConsent) return 'Allow your voice on the server in the settings (female voice for now)'
   if (status.ownVoice === 'ready') return 'Your own voice is in use'
   if (status.ownVoice === 'rejected') return 'Your recording was too short: record again (female voice for now)'
+  if (status.ownVoice === 'unknown-language') {
+    return 'Your recording is in a language this server doesn’t speak: record again in yours (female voice for now)'
+  }
   if (!recorded) return 'Record your voice in the settings (female voice for now)'
   return 'Preparing your voice…'
 }

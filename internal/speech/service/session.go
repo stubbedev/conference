@@ -282,7 +282,13 @@ func (s *session) finishSample(ctx context.Context, speakerID, code string) erro
 	}
 
 	lang, ok := s.settings.languages.get(code)
-	if !ok || len(audio) < ownVoicePrepared {
+	if !ok {
+		s.emit(ctx, wire.Notice{Type: wire.TypeNotice, Code: wire.NoticeOwnVoiceLanguage, Lang: "", Seconds: seconds(len(audio))})
+
+		return nil
+	}
+
+	if len(audio) < ownVoicePrepared {
 		s.emit(ctx, wire.Notice{Type: wire.TypeNotice, Code: wire.NoticeOwnVoiceRejected, Lang: "", Seconds: seconds(len(audio))})
 
 		return nil

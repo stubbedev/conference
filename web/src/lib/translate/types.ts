@@ -134,8 +134,8 @@ export interface TranslatorStatus {
   /** Sentences the speech service could not translate and sent as said. */
   failedTranslations: number
   loading: Loading | null
-  /** This member's recorded own voice: in use, or turned down as too short or silent. */
-  ownVoice: 'off' | 'ready' | 'rejected'
+  /** This member's recorded own voice: in use, or turned down as too short or silent, or in a language the service doesn't speak. */
+  ownVoice: 'off' | 'ready' | 'rejected' | 'unknown-language'
   /** Translated voices skipped because they would have played too late. */
   droppedVoices: number
 }
