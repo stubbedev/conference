@@ -59,6 +59,55 @@ type speaker struct {
 	// arrives (read loop only); prepared is that sample once it is ready.
 	incoming []int16
 	prepared atomic.Pointer[reference]
+	// sample counts the samples begun and forgotten, so a sample still
+	// being prepared when it is forgotten or replaced is never kept;
+	// keeping guards it together with prepared.
+	keeping sync.Mutex
+	sample  uint64
+}
+
+// beginSample starts preparing a new sample, which supersedes any still
+// being prepared; it returns the generation keepSample must be given.
+func (s *speaker) beginSample() uint64 {
+	s.keeping.Lock()
+	defer s.keeping.Unlock()
+
+	s.sample++
+
+	return s.sample
+}
+
+// keepSample makes prepared the speaker's own voice, unless the sample
+// was forgotten or replaced since it began.
+func (s *speaker) keepSample(generation uint64, prepared *reference) bool {
+	s.keeping.Lock()
+	defer s.keeping.Unlock()
+
+	if generation != s.sample {
+		return false
+	}
+
+	s.prepared.Store(prepared)
+
+	return true
+}
+
+// stillKept reports whether the sample of this generation is still the
+// speaker's own voice.
+func (s *speaker) stillKept(generation uint64) bool {
+	s.keeping.Lock()
+	defer s.keeping.Unlock()
+
+	return generation == s.sample
+}
+
+// forgetSample drops the own voice and any sample still being prepared.
+func (s *speaker) forgetSample() {
+	s.keeping.Lock()
+	defer s.keeping.Unlock()
+
+	s.sample++
+	s.prepared.Store(nil)
 }
 
 // voiceTargets are the languages someone wants a translated voice in;
@@ -111,6 +160,8 @@ func newSession(ctx context.Context, settings Settings, engines speechEngines, m
 			context:        nil,
 			incoming:       nil,
 			prepared:       atomic.Pointer[reference]{},
+			keeping:        sync.Mutex{},
+			sample:         0,
 		},
 		pending: atomic.Int64{},
 	}
@@ -228,16 +279,22 @@ func (s *session) finishSample(ctx context.Context, speakerID, code string) erro
 		return nil
 	}
 
-	s.tasks.Go(func() { s.prepare(ctx, current, audio, lang) })
+	generation := current.beginSample()
+
+	s.tasks.Go(func() { s.prepare(ctx, current, generation, audio, lang) })
 
 	return nil
 }
 
-func (s *session) prepare(ctx context.Context, current *speaker, audio []int16, lang language) {
+func (s *session) prepare(ctx context.Context, current *speaker, generation uint64, audio []int16, lang language) {
 	text, err := s.engines.transcribe(ctx, audio, lang)
 	if err != nil || text == "" {
 		if err != nil {
 			logFailure(ctx, "own voice sample", err)
+		}
+
+		if !current.stillKept(generation) {
+			return
 		}
 
 		s.emit(ctx, wire.Notice{Type: wire.TypeNotice, Code: wire.NoticeOwnVoiceRejected, Lang: "", Seconds: seconds(len(audio))})
@@ -253,10 +310,13 @@ func (s *session) prepare(ctx context.Context, current *speaker, audio []int16, 
 	}
 
 	prepared := &reference{wav: encoded, text: text, stock: closestStock(audio)}
-	current.prepared.Store(prepared)
+	if !current.keepSample(generation, prepared) {
+		return
+	}
+
 	s.emit(ctx, wire.Notice{Type: wire.TypeNotice, Code: wire.NoticeOwnVoiceReady, Lang: "", Seconds: seconds(len(audio))})
 
-	if warmer, ok := s.engines.(voiceWarmer); ok {
+	if warmer, ok := s.engines.(voiceWarmer); ok && current.stillKept(generation) {
 		err = warmer.warmVoice(ctx, prepared)
 		if err != nil {
 			logFailure(ctx, "own voice warm-up", err)
@@ -273,7 +333,7 @@ func (s *session) forgetVoice(speakerID string) error {
 	}
 
 	current.incoming = nil
-	current.prepared.Store(nil)
+	current.forgetSample()
 
 	return nil
 }

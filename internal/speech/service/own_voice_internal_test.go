@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +67,17 @@ func (r *recordingVoice) seen() []bool {
 func newOwnVoiceSession(t *testing.T, cloning string, engines speechEngines) (*session, *outbox) {
 	t.Helper()
 
+	opened, out := openUnclosed(t, cloning, engines)
+	t.Cleanup(opened.close)
+
+	return opened, out
+}
+
+// openUnclosed is a session the test closes itself, to wait for every
+// sample it began to be prepared.
+func openUnclosed(t *testing.T, cloning string, engines speechEngines) (*session, *outbox) {
+	t.Helper()
+
 	out := newOutbox()
 
 	opened, err := newSession(t.Context(), load(t, map[string]string{envEngines: enginesFake, envCloning: cloning}), engines, anna, out.send)
@@ -73,7 +85,6 @@ func newOwnVoiceSession(t *testing.T, cloning string, engines speechEngines) (*s
 		t.Fatalf("session: %v", err)
 	}
 
-	t.Cleanup(opened.close)
 	opened.setTargets([]string{"de", "en"})
 
 	return opened, out
@@ -356,6 +367,88 @@ func TestForgetVoiceDropsEverything(t *testing.T) {
 	err = opened.forgetVoice(sam)
 	if err == nil {
 		t.Fatal("another member made this speaker's voice be forgotten")
+	}
+}
+
+// heldTranscripts transcribe the first request only once release is
+// closed, telling held when it is waiting; later requests are answered
+// at once.
+func heldTranscripts(held chan<- struct{}, release <-chan struct{}) func(context.Context, language) (string, error) {
+	var begun atomic.Bool
+
+	return func(ctx context.Context, lang language) (string, error) {
+		if begun.CompareAndSwap(false, true) {
+			held <- struct{}{}
+
+			<-release
+		}
+
+		return echoTranscripts(ctx, lang)
+	}
+}
+
+func readyNotices(messages []any) []wire.Notice {
+	var ready []wire.Notice
+
+	for _, message := range messages {
+		if notice, ok := message.(wire.Notice); ok && notice.Code == wire.NoticeOwnVoiceReady {
+			ready = append(ready, notice)
+		}
+	}
+
+	return ready
+}
+
+func TestAVoiceForgottenWhilePreparedIsNeverUsed(t *testing.T) {
+	t.Parallel()
+
+	held, release := make(chan struct{}), make(chan struct{})
+	engines := &recordingVoice{
+		transcribeFn: heldTranscripts(held, release), translateFn: echoTranslations,
+		failCloned: false, unconverted: false, mu: sync.Mutex{}, calls: nil,
+	}
+	opened, out := openUnclosed(t, "true", engines)
+
+	sendSample(t, opened, 8)
+	<-held
+
+	err := opened.forgetVoice(anna)
+	if err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+
+	close(release)
+	opened.close()
+
+	if ready := readyNotices(out.snapshot()); len(ready) != 0 {
+		t.Fatalf("told the speaker a forgotten voice is ready: %+v", ready)
+	}
+
+	job := sentence(t, opened, voiceOwn, 1)
+	opened.sentence(t.Context(), opened.speaker, job, line{seq: 0, text: heardGerman})
+
+	if got := engines.seen(); len(got) == 0 || slices.Contains(got, true) {
+		t.Fatalf("voice calls %v, want only stock-voice requests after the voice was forgotten", got)
+	}
+}
+
+func TestANewerRecordingIsNotReplacedByAnOlderOne(t *testing.T) {
+	t.Parallel()
+
+	held, release := make(chan struct{}), make(chan struct{})
+	opened, out := openUnclosed(t, "true", stubEngines{transcribeFn: heldTranscripts(held, release), translateFn: echoTranslations})
+
+	sendSample(t, opened, 8)
+	<-held
+	sendSample(t, opened, 10)
+	out.waitFor(t, noticeOf(wire.NoticeOwnVoiceReady))
+
+	close(release)
+	opened.close()
+
+	ready := readyNotices(out.snapshot())
+	if len(ready) != 1 || ready[0].Seconds != 10 {
+		t.Fatalf("ready notices %+v, want one, for the newer 10 s recording", ready)
 	}
 }
 
