@@ -27,6 +27,12 @@ const (
 	// 15 s; the transcript is made from what is kept, so it still matches.
 	ownVoiceMax      = 14 * vad.Rate
 	ownVoicePrepared = 6 * vad.Rate
+
+	// A speaker has at most this many voice requests out at once, over
+	// all their target languages and the pieces of a long translation,
+	// so a few speakers can't flood the voice engine with the backlog
+	// that the browser's lag skip would then hide.
+	voicesAtOnce = 4
 )
 
 type voiceFrame struct {
@@ -130,6 +136,8 @@ type session struct {
 	voices   atomic.Pointer[voiceTargets]
 	speaker  *speaker
 	pending  atomic.Int64
+	// voicing holds a slot for every voice request out (voicesAtOnce).
+	voicing chan struct{}
 }
 
 var errForeignSpeaker = errors.New("speaker is not the member the token was minted for")
@@ -164,6 +172,7 @@ func newSession(ctx context.Context, settings Settings, engines speechEngines, m
 			sample:         0,
 		},
 		pending: atomic.Int64{},
+		voicing: make(chan struct{}, voicesAtOnce),
 	}
 	created.targets.Store(&[]language{})
 	created.voices.Store(&voiceTargets{all: true, codes: nil})
@@ -513,18 +522,28 @@ func (s *session) translate(ctx context.Context, current *speaker, job final, ta
 
 	translating := time.Since(started)
 
-	// A long translation is voiced in pieces, all asked for at once and
-	// sent in order, so the listener hears its start while the rest is
-	// still being made.
+	// A long translation is voiced in pieces, asked for in order as
+	// voice slots free up and sent in order, so the listener hears its
+	// start while the rest is still being made.
 	pieces := speechPieces(translated)
 	voiced := make([]chan *voiceFrame, len(pieces))
 
 	var voicing sync.WaitGroup
 
-	for i, piece := range pieces {
-		voiced[i] = make(chan *voiceFrame, 1)
+	for index, piece := range pieces {
+		voiced[index] = make(chan *voiceFrame, 1)
 
-		voicing.Go(func() { voiced[i] <- s.voice(ctx, current, job, target, said.seq, piece, i, translating) })
+		if !s.takeVoiceSlot(ctx) {
+			voiced[index] <- nil
+
+			continue
+		}
+
+		voicing.Go(func() {
+			defer s.releaseVoiceSlot()
+
+			voiced[index] <- s.voice(ctx, current, job, target, said.seq, piece, index, translating)
+		})
 	}
 
 	failed := false
@@ -547,6 +566,21 @@ func (s *session) translate(ctx context.Context, current *speaker, job final, ta
 	if failed {
 		s.emit(ctx, wire.Notice{Type: wire.TypeNotice, Code: wire.NoticeVoiceFailed, Lang: target.Code, Seconds: 0})
 	}
+}
+
+// takeVoiceSlot waits for one of the speaker's voice slots, or reports
+// that the session ended first.
+func (s *session) takeVoiceSlot(ctx context.Context) bool {
+	select {
+	case s.voicing <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *session) releaseVoiceSlot() {
+	<-s.voicing
 }
 
 // voice speaks one piece of a translation, in the speaker's own voice

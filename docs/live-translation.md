@@ -635,9 +635,11 @@ ten seconds to be given its token and ten to open.
 
 A translation of 80 characters or more is voiced in pieces, split where
 a speaker would pause (punctuation followed by a space, at least 30
-characters a piece): all pieces are asked for at once and sent in order,
+characters a piece): the pieces are asked for in order and sent in order,
 so listeners hear the start of a long sentence while the rest is still
-being made. With OpenAI's voice and a local conversion on an M1 Max the
+being made. A speaker has at most four voice requests out at once, over
+all their listeners' languages, so a few speakers with long sentences
+can't flood the voice engine. With OpenAI's voice and a local conversion on an M1 Max the
 first sound came 0.3–1.3 s sooner for a two-sentence translation. A
 piece that is slow to come leaves a pause in the middle rather than
 before the sentence.
