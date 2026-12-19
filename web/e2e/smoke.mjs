@@ -745,6 +745,8 @@ const sidebarGeometry = `(() => {
   return {
     asideLeft: Math.round(a.left),
     asideRight: Math.round(a.right),
+    asideBottom: Math.round(a.bottom),
+    footerTop: Math.round(document.querySelector('footer').getBoundingClientRect().top),
     mainLeft: Math.round(m.left),
     mainRight: Math.round(m.right),
     scrollWidth: document.documentElement.scrollWidth,
@@ -920,6 +922,38 @@ async function checkTooltips(failures, browser) {
   await shown('moving keyboard focus to the next control')
   await press(browser, idle)
   await closed('after clicking away from a keyboard-focused control')
+}
+
+async function pickFromMoreOptions(failures, label, browser, item) {
+  const more = (await callJs(browser, callBarLayout)).controls.find((c) => c.label === 'More options')
+  check(failures, label, more, 'no "More options" button on the call bar')
+  if (!more) return false
+  await press(browser, more)
+  const target = await waitForCall(browser, menuItemCentre, [item], Boolean, CONTROL_WAIT_MS)
+  check(failures, label, target.ok, `no "${item}" item in the "More options" menu`)
+  if (!target.ok) return false
+  await press(browser, target.value)
+  return true
+}
+
+// In full screen the call bar floats over the stage; an open side panel
+// keeps it in place below, so the chat's message box stays uncovered.
+async function checkSidebarInFullscreen(failures, browser) {
+  const label = 'side panel in full screen'
+  check(failures, label, await clickButtonByTitle(browser, 'Open chat'), 'no "Open chat" button')
+  if (await pickFromMoreOptions(failures, label, browser, 'Full screen')) {
+    const clear = await waitFor(
+      browser,
+      `document.fullscreenElement !== null && ${sidebarGeometry}`,
+      (g) => g && g.asideBottom <= g.footerTop,
+      CONTROL_WAIT_MS,
+    )
+    check(failures, label, clear.ok, `expected the side panel to end above the call bar in full screen: ${JSON.stringify(clear.value)}`)
+    await pickFromMoreOptions(failures, label, browser, 'Exit full screen')
+  }
+  const left = await waitFor(browser, 'document.fullscreenElement === null', Boolean, CONTROL_WAIT_MS)
+  check(failures, label, left.ok, 'the page stayed in full screen')
+  check(failures, label, await clickButtonByTitle(browser, 'Close chat'), 'no "Close chat" button')
 }
 
 // A phone-sized window: narrower than Tailwind's sm breakpoint, where the
@@ -1149,6 +1183,7 @@ async function main() {
       await checkPinRoundTrip(failures, `pinning browser ${i}`, browser)
     }
     await checkTooltips(failures, browsers[1])
+    await checkSidebarInFullscreen(failures, browsers[1])
     await checkPhoneStage(failures, browsers[1])
 
     await checkSimulcast(failures, browsers[0], browsers[1])

@@ -285,7 +285,7 @@ export default function Room() {
 
   if (phase === 'joining') return <JoiningScreen />
 
-  const controlsOver = fullscreen || (layout.phone && layout.mainTile !== null && !panel.sidebar)
+  const controlsOver = !panel.sidebar && (fullscreen || (layout.phone && layout.mainTile !== null))
 
   return (
     <div className="relative flex h-dvh flex-col bg-muted/40">
