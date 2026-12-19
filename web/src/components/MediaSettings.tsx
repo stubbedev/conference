@@ -16,7 +16,6 @@ import {
   type DevicePrefs,
 } from '@/hooks/media'
 import { askForSpeaker, audioOutputs } from '@/hooks/audio-output'
-import { Disclosure } from '@/components/Disclosure'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
 import { ThemeSelect } from '@/components/ThemeSelect'
@@ -272,24 +271,28 @@ const SCROLL_SHADOWS: CSSProperties = {
   ].join(', '),
 }
 
+function SettingsSection({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section>
+      <h3 className="mb-3 text-sm font-medium">{title}</h3>
+      {children}
+    </section>
+  )
+}
+
 export function DeviceSettingsPanel({
   translation,
   ...props
 }: DeviceSettingsProps & { translation?: ReactNode }) {
   return (
     <div className="min-h-0 overflow-y-auto p-4" style={SCROLL_SHADOWS}>
-      <p className="mb-3 text-sm font-medium">Audio and video</p>
-      <DeviceSettings {...props} />
+      <SettingsSection title="Audio and video">
+        <DeviceSettings {...props} />
+      </SettingsSection>
       {translation && (
         <>
-          <Separator className="my-3" />
-          <Disclosure
-            title="Live translation"
-            className="border-0"
-            contentClassName="px-0 pb-0"
-          >
-            {translation}
-          </Disclosure>
+          <Separator className="my-4" />
+          <SettingsSection title="Live translation">{translation}</SettingsSection>
         </>
       )}
       <Separator className="my-4" />

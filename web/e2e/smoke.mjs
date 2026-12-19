@@ -959,11 +959,11 @@ async function checkSidebarInFullscreen(failures, browser) {
 // A phone-sized window: narrower than Tailwind's sm breakpoint, where the
 // stage shows one member edge to edge under controls that hide.
 const PHONE_WINDOW = { width: 375, height: 700 }
-const SETTINGS_LABEL = 'Audio and video settings'
+const SETTINGS_LABEL = 'Settings'
 const CONTROLS_HIDE_WAIT_MS = 5000
 
 const settingsPanel = `(() => {
-  const panel = document.querySelector('[data-slot="popover-content"]')
+  const panel = document.querySelector('[data-slot="dialog-content"]')
   if (!panel) return null
   const r = panel.getBoundingClientRect()
   return {
@@ -1066,26 +1066,22 @@ async function checkPhoneStage(failures, browser) {
   }
 }
 
-// On a phone the device settings are reached through "More options", and
-// the panel they open fits the window.
+// On a phone the settings button sits on the call bar and opens a sheet
+// along the bottom edge that fits the window.
 async function checkSettingsOnPhone(failures, browser) {
   const label = 'settings on a phone'
   const layout = await callJs(browser, callBarLayout)
-  const more = layout.controls.find((c) => c.label === 'More options')
-  check(failures, label, more, `no "More options" button in a ${PHONE_WINDOW.width}px window: ${JSON.stringify(layout.controls)}`)
-  if (!more) return
-  await press(browser, more)
-  const item = await waitForCall(browser, menuItemCentre, [SETTINGS_LABEL], Boolean, CONTROL_WAIT_MS)
-  check(failures, label, item.ok, `no "${SETTINGS_LABEL}" item in the "More options" menu`)
-  if (!item.ok) return
-  await press(browser, item.value)
+  const settings = layout.controls.find((c) => c.label === SETTINGS_LABEL)
+  check(failures, label, settings, `no "${SETTINGS_LABEL}" button in a ${PHONE_WINDOW.width}px window: ${JSON.stringify(layout.controls)}`)
+  if (!settings) return
+  await press(browser, settings)
   const open = await waitFor(
     browser,
     settingsPanel,
-    (p) => p !== null && p.microphone && p.camera && p.left >= 0 && p.top >= 0 && p.right <= p.width && p.bottom <= p.height && p.scrollWidth <= p.width,
+    (p) => p !== null && p.microphone && p.camera && p.left === 0 && p.top >= 0 && p.right === p.width && p.bottom === p.height && p.scrollWidth <= p.width,
     CONTROL_WAIT_MS,
   )
-  check(failures, label, open.ok, `expected the microphone and camera settings open within the window: ${JSON.stringify(open.value)}`)
+  check(failures, label, open.ok, `expected the microphone and camera settings open in a sheet along the bottom of the window: ${JSON.stringify(open.value)}`)
   await pressKey(browser, 'Escape', 'Escape', 27)
   const closed = await waitFor(browser, settingsPanel, (p) => p === null, CONTROL_WAIT_MS)
   check(failures, label, closed.ok, 'Escape left the settings open')

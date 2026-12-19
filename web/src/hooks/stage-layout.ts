@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react
 
 import { useElementSize } from '@/hooks/element-size'
 import { useLatest } from '@/hooks/latest'
-import { usePhoneStage } from '@/hooks/phone-stage'
+import { useMediaQuery } from '@/hooks/media-query'
 import { bestGrid, tileRatio } from '@/lib/layout'
 import type { RoomClient } from '@/lib/sfu'
 import { LOCAL_CAMERA_KEY, LOCAL_SCREEN_KEY, layoutLayer, LOCAL_SOURCE, mainTileKey, type Tile } from '@/lib/tiles'
@@ -12,6 +12,7 @@ export const TILE_GAP = 8
 export const STAGE_TOP = 64
 export const CONTROLS_HEIGHT = 68
 const STAGE_PADDING = 8
+const PHONE_STAGE_QUERY = 'not all and (min-width: 40rem) and (min-height: 30rem)'
 
 type UserPin = { kind: 'auto' } | { kind: 'none' } | { kind: 'tile'; key: string }
 
@@ -27,7 +28,7 @@ export function useStageLayout(
   remoteTiles: readonly Tile[],
 ) {
   const [userPin, setUserPin] = useState<UserPin>({ kind: 'auto' })
-  const phone = usePhoneStage()
+  const phone = useMediaQuery(PHONE_STAGE_QUERY)
 
   const allTiles = useMemo<Tile[]>(() => {
     const list: Tile[] = []

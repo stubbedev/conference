@@ -3,19 +3,16 @@ import type { ReactNode } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
-import { cn } from '@/lib/utils'
 
 interface DisclosureProps {
   title: string
   children: ReactNode
-  className?: string
-  contentClassName?: string
 }
 
 /** A collapsed section: the settings behind it stay out of the way until asked for. */
-export function Disclosure({ title, children, className, contentClassName }: DisclosureProps) {
+export function Disclosure({ title, children }: DisclosureProps) {
   return (
-    <Collapsible className={cn('rounded-lg border', className)}>
+    <Collapsible className="rounded-lg border">
       <CollapsibleTrigger asChild>
         <Button
           type="button"
@@ -27,7 +24,7 @@ export function Disclosure({ title, children, className, contentClassName }: Dis
           <ChevronDown className="transition-transform group-data-[state=open]:rotate-180" />
         </Button>
       </CollapsibleTrigger>
-      <CollapsibleContent className={cn('px-3 pb-3', contentClassName)}>{children}</CollapsibleContent>
+      <CollapsibleContent className="px-3 pb-3">{children}</CollapsibleContent>
     </Collapsible>
   )
 }
