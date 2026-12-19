@@ -28,7 +28,7 @@ import { MIN_UTTERANCE_SAMPLES, RATE, type Segment } from '@/lib/speech/vad'
 import { WarmUps } from '@/lib/speech/warm-ups'
 import { webgpuAvailable } from '@/lib/speech/webgpu'
 import { MicCapture } from '@/lib/translate/capture'
-import { isFor, PROVIDES_NOTHING, type CaptionLine, type LangPrefs, type RoomMessage, type TranslationLevel, type TranslationLine, type TranslatorStatus } from '@/lib/translate/types'
+import { CLAIMING, isFor, PROVIDES_NOTHING, type CaptionLine, type LangPrefs, type RoomMessage, type TranslationLevel, type TranslationLine, type TranslatorStatus } from '@/lib/translate/types'
 import type { Translator, TranslatorEvents } from '@/lib/translate/translator'
 import { VoicePlayer } from '@/lib/translate/voice'
 
@@ -83,7 +83,9 @@ export class LocalTranslator implements Translator {
   private readonly voiceless = new Set<string>()
   private readonly notes = new Set<string>()
   private warmUps: WarmUps | null = null
-  private status: TranslatorStatus = { state: 'claiming', detail: '', sameLanguage: false, failedTranslations: 0, loading: null }
+  // This runtime makes no voice from a recording and plays every voice,
+  // so its ownVoice stays off and it drops none.
+  private status: TranslatorStatus = CLAIMING
   private selfPrefs: LangPrefs
   private stopped = false
   private readonly events: TranslatorEvents
@@ -136,6 +138,10 @@ export class LocalTranslator implements Translator {
     this.setStatus({ state: 'live', detail: '' })
     void this.prepare().catch((error: unknown) => this.fail(error))
   }
+
+  // Every browser speaks in the voice its server chose for each language:
+  // a recorded voice never leaves this device, and nothing here uses it.
+  setOwnVoiceSample(): void {}
 
   setLocalMic(track: MediaStreamTrack | null): void {
     this.capture.setTrack(track)
@@ -249,7 +255,7 @@ export class LocalTranslator implements Translator {
   }
 
   private announce(): void {
-    this.client?.setProvides({ captions: this.captioning, translates: this.translates, voices: [] })
+    this.client?.setProvides({ captions: this.captioning, translates: this.translates, voices: [], ownVoice: false })
     this.reassign()
   }
 

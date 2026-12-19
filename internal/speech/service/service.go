@@ -301,6 +301,10 @@ func audio(ctx context.Context, current *session, data []byte) error {
 		return fmt.Errorf("audio frame: %w", err)
 	}
 
+	if header.Sample {
+		return current.sampleAudio(header, pcm)
+	}
+
 	return current.audio(ctx, header, pcm)
 }
 
@@ -316,9 +320,19 @@ func handle(connCtx, ctx context.Context, conn *websocket.Conn, current *session
 	case wire.TypeHello:
 		log.Printf("targets: %s", strings.Join(current.setTargets(message.Targets), ","))
 
-		return write(connCtx, conn, wire.Command{Type: wire.TypeReady, Targets: nil, Speaker: ""})
+		if message.VoiceTargets == nil {
+			current.voiceEveryTarget()
+		} else {
+			current.voiceOnly(*message.VoiceTargets)
+		}
+
+		return write(connCtx, conn, wire.Command{Type: wire.TypeReady, Targets: nil, VoiceTargets: nil, Speaker: "", Lang: ""})
 	case wire.TypeEnd:
 		return current.end(ctx, message.Speaker)
+	case wire.TypeVoiceSample:
+		return current.finishSample(ctx, message.Speaker, message.Lang)
+	case wire.TypeForgetVoice:
+		return current.forgetVoice(message.Speaker)
 	default:
 		return nil
 	}

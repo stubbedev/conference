@@ -24,6 +24,13 @@ type Status struct {
 	Models    *Models         `json:"models,omitempty"`
 	Languages []wire.Language `json:"languages"`
 	External  bool            `json:"external"`
+	// OwnVoice says whether a speaker can be heard in their own voice,
+	// cloned or converted; the app only offers it then.
+	OwnVoice bool `json:"ownVoice"`
+	// OwnVoiceExternal says whether the recording a speaker makes for
+	// their own voice reaches a service outside this network, which the
+	// app tells them before they agree to record.
+	OwnVoiceExternal bool `json:"ownVoiceExternal"`
 }
 
 // Status reports whether live translation can run with these settings.
@@ -36,13 +43,15 @@ func (s Settings) Status() Status {
 	}
 
 	status := Status{
-		Available: s.ready(),
-		Reason:    s.notReadyReason(),
-		Mode:      string(s.runtime),
-		Fake:      s.standIn(),
-		Models:    nil,
-		Languages: langs,
-		External:  s.external(),
+		Available:        s.ready(),
+		Reason:           s.notReadyReason(),
+		Mode:             string(s.runtime),
+		Fake:             s.standIn(),
+		Models:           nil,
+		Languages:        langs,
+		External:         s.external(),
+		OwnVoice:         s.ownVoice(),
+		OwnVoiceExternal: s.ownVoiceExternal(),
 	}
 
 	if s.runtime == runInBrowser {

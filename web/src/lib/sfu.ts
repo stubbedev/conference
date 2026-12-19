@@ -359,6 +359,7 @@ export class RoomClient {
   private sealing = new Serial()
   private opening = new Serial()
   private provides: Provides = PROVIDES_NOTHING
+  private recordingBy = ''
   private election = new Election()
   private room: Room = {
     inCall: (member) => member === this.selfId || this.members.has(member),
@@ -456,6 +457,7 @@ export class RoomClient {
           this.iceServers = msg.iceServers
           this.resumeToken = msg.resume
           this.selfId = msg.self.id
+          this.recordingBy = msg.recorder
           this.elect()
           for (const member of msg.members) this.members.set(member.id, member)
           this.emit('welcome', { self: msg.self, members: msg.members, recorder: msg.recorder, translatingBy: msg.translatingBy })
@@ -498,6 +500,15 @@ export class RoomClient {
   /** Rejoin token for replacing this membership after a dropped connection. */
   get resume(): string {
     return this.resumeToken
+  }
+
+  /**
+   * The member recording the room, or '' when nobody is. Kept here, not
+   * only in the welcome and recording events, for a translator that
+   * attaches after the welcome.
+   */
+  get recorder(): string {
+    return this.recordingBy
   }
 
   /** Language settings other members have announced so far. */
@@ -1030,6 +1041,8 @@ export class RoomClient {
         return
       }
       case 'recording':
+        if (msg.on) this.recordingBy = msg.from
+        else if (this.recordingBy === msg.from) this.recordingBy = ''
         this.emit('recording', { from: msg.from, on: msg.on })
         return
       case 'lang': {

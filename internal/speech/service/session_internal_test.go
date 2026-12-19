@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,8 +32,8 @@ func (s stubEngines) translate(_ context.Context, text string, _, target languag
 	return s.translateFn(text, target)
 }
 
-func (stubEngines) speak(context.Context, string, language, voiceChoice) (speech, error) {
-	return speech{pcm: []byte{0, 0}, rate: vad.Rate}, nil
+func (stubEngines) speak(context.Context, string, language, voiceChoice, *reference) (speech, error) {
+	return speech{pcm: []byte{0, 0}, rate: vad.Rate, converting: 0}, nil
 }
 
 // voicelessEngines transcribe and translate like their stubEngines and
@@ -41,8 +42,8 @@ type voicelessEngines struct {
 	stubEngines
 }
 
-func (voicelessEngines) speak(context.Context, string, language, voiceChoice) (speech, error) {
-	return speech{pcm: nil, rate: 0}, errEngineDown
+func (voicelessEngines) speak(context.Context, string, language, voiceChoice, *reference) (speech, error) {
+	return speech{pcm: nil, rate: 0, converting: 0}, errEngineDown
 }
 
 func noticed(code, lang string) func(any) bool {
@@ -132,7 +133,7 @@ func speakUntilSpeaking(ctx context.Context, t *testing.T, opened *session, lang
 		t.Fatalf("fixture: %v", err)
 	}
 
-	header := wire.AudioHeader{Speaker: anna, Lang: lang, Voice: ""}
+	header := wire.AudioHeader{Speaker: anna, Lang: lang, Voice: "", Sample: false}
 
 	for offset := 0; offset < len(samples); offset += chunk {
 		err = opened.audio(ctx, header, samples[offset:min(offset+chunk, len(samples))])
@@ -167,7 +168,7 @@ func TestLanguageSwitchEndsTheSentenceInTheOldLanguage(t *testing.T) {
 
 	speakUntilSpeaking(ctx, t, opened, "de")
 
-	err := opened.audio(ctx, wire.AudioHeader{Speaker: anna, Lang: "en", Voice: ""}, make([]int16, chunk))
+	err := opened.audio(ctx, wire.AudioHeader{Speaker: anna, Lang: "en", Voice: "", Sample: false}, make([]int16, chunk))
 	if err != nil {
 		t.Fatalf("audio: %v", err)
 	}
@@ -330,7 +331,7 @@ func speakUntilInterim(ctx context.Context, t *testing.T, opened *session, start
 		t.Fatalf("fixture: %v", err)
 	}
 
-	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: ""}
+	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: "", Sample: false}
 
 	for offset := 0; offset < len(samples); offset += chunk {
 		err = opened.audio(ctx, header, samples[offset:min(offset+chunk, len(samples))])
@@ -417,7 +418,7 @@ func TestSentenceCutAtAPauseIsTranslatedWhole(t *testing.T) {
 	}
 
 	samples = append(samples, make([]int16, vad.Rate)...)
-	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: ""}
+	header := wire.AudioHeader{Speaker: anna, Lang: "de", Voice: "", Sample: false}
 
 	for offset := 0; offset < len(samples); offset += chunk {
 		err = opened.audio(ctx, header, samples[offset:min(offset+chunk, len(samples))])
@@ -463,4 +464,70 @@ func finalTexts(messages []any, lang string) []string {
 	}
 
 	return texts
+}
+
+// crowdedVoice is a voice engine that takes a while to speak and records
+// how many requests it had at once.
+type crowdedVoice struct {
+	stubEngines
+
+	active atomic.Int64
+	most   atomic.Int64
+	spoken atomic.Int64
+}
+
+func (c *crowdedVoice) speak(context.Context, string, language, voiceChoice, *reference) (speech, error) {
+	now := c.active.Add(1)
+	defer c.active.Add(-1)
+
+	for {
+		most := c.most.Load()
+		if now <= most || c.most.CompareAndSwap(most, now) {
+			break
+		}
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	c.spoken.Add(1)
+
+	return speech{pcm: []byte{0, 0}, rate: vad.Rate, converting: 0}, nil
+}
+
+func TestASpeakerHasAFewVoiceRequestsOutAtOnce(t *testing.T) {
+	t.Parallel()
+
+	const clause = "this clause is long enough to be voiced on its own"
+
+	long := strings.Repeat(clause+", ", 5) + clause + "."
+	pieces := len(speechPieces(long))
+
+	engines := &crowdedVoice{
+		transcribeFn: echoTranscripts, translateFn: func(string, language) (string, error) { return long, nil },
+		active: atomic.Int64{}, most: atomic.Int64{}, spoken: atomic.Int64{},
+	}
+	opened, out := newOwnVoiceSession(t, "", engines)
+	targets := opened.setTargets([]string{"en", "sv", "da", "fr"})
+
+	opened.sentence(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), line{seq: 0, text: heardGerman})
+
+	if most := engines.most.Load(); most > voicesAtOnce {
+		t.Errorf("%d voice requests out at once, want at most %d", most, voicesAtOnce)
+	}
+
+	want := int64(pieces * len(targets))
+	if spoken := engines.spoken.Load(); pieces < 2 || spoken != want {
+		t.Fatalf("spoke %d pieces, want all %d (%d pieces in %d languages)", spoken, want, pieces, len(targets))
+	}
+
+	frames := 0
+
+	for _, message := range out.snapshot() {
+		if _, ok := message.(voiceFrame); ok {
+			frames++
+		}
+	}
+
+	if int64(frames) != want {
+		t.Fatalf("sent %d voice frames, want %d", frames, want)
+	}
 }

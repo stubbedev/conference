@@ -1,6 +1,7 @@
 package service
 
 import (
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -302,4 +303,42 @@ func TestTranscribeResponseFormat(t *testing.T) {
 
 func lookup(values map[string]string) func(string) string {
 	return func(name string) string { return values[name] }
+}
+
+func TestOwnVoiceExternalNamesOnlyTheEnginesTheRecordingReaches(t *testing.T) {
+	t.Parallel()
+
+	const outside = "https://speech.example.com/v1"
+
+	local := func(changes map[string]string) map[string]string {
+		values := map[string]string{
+			prefixTranscribe + "_URL": whisperURL,
+			envTranslateURL:           "http://10.0.0.5:11434/",
+			prefixVoice + "_URL":      "http://localhost:8880/v1",
+			envCloning:                cloningOn,
+		}
+		maps.Copy(values, changes)
+
+		return values
+	}
+
+	for _, tc := range []struct {
+		name    string
+		changes map[string]string
+		want    bool
+	}{
+		{name: "every engine on this network", changes: nil, want: false},
+		{name: "an outside translation engine", changes: map[string]string{envTranslateURL: outside}, want: false},
+		{name: "an outside transcription engine", changes: map[string]string{prefixTranscribe + "_URL": outside}, want: true},
+		{name: "an outside cloning voice engine", changes: map[string]string{prefixVoice + "_URL": outside}, want: true},
+		{name: "no own voice", changes: map[string]string{prefixTranscribe + "_URL": outside, envCloning: ""}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := load(t, local(tc.changes)).Status().OwnVoiceExternal; got != tc.want {
+				t.Fatalf("ownVoiceExternal %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

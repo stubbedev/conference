@@ -15,6 +15,8 @@ export interface AudioHeader {
   speaker: string
   lang: string
   voice: VoiceChoice
+  /** Part of the speaker's recorded own voice, not of the call. */
+  sample?: true
 }
 
 export function packAudio(header: AudioHeader, pcm: ArrayBuffer): ArrayBuffer {
@@ -28,6 +30,8 @@ export function packAudio(header: AudioHeader, pcm: ArrayBuffer): ArrayBuffer {
 
 /** A sentence of this member's speech, spoken in another language. */
 export interface Voice {
+  /** The sentence it is a piece of: a long one is voiced in several. */
+  segId: string
   lang: string
   rate: number
   pcm: Float32Array
@@ -53,14 +57,15 @@ export function parseVoice(frame: ArrayBuffer): Voice | Refused {
   if ('refused' in header) return { refused: 'its header is not JSON' }
   if (typeof header.value !== 'object' || header.value === null) return { refused: 'its header is not an object' }
 
-  const { lang, rate } = header.value as Record<string, unknown>
+  const { segId, lang, rate } = header.value as Record<string, unknown>
   if (!isLabel(lang)) return noLabel('lang')
   if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return { refused: 'its rate is not a positive number' }
+  if (!isLabel(segId)) return noLabel('segId')
 
   const samples = new Int16Array(frame.slice(samplesAt))
   const pcm = new Float32Array(samples.length)
   for (let i = 0; i < samples.length; i++) pcm[i] = samples[i] / 0x8000
-  return { lang, rate, pcm }
+  return { segId, lang, rate, pcm }
 }
 
 /** Why a sentence has no voice in a language, by the code of the service's notice. */
@@ -72,6 +77,8 @@ export type SpeechMessage =
   | { type: 'caption'; caption: CaptionLine }
   /** A sentence went out without a voice in lang; translated tells whether its caption there is a translation. */
   | { type: 'unvoiced'; lang: string; translated: boolean }
+  /** The speaker's recorded voice is in use, or was turned down as too short or silent. */
+  | { type: 'own-voice'; state: 'ready' | 'rejected' | 'unknown-language' }
 
 /**
  * parseSpeechMessage reads a text frame of the speech service that
@@ -94,6 +101,9 @@ export function parseSpeechMessage(data: string, speaker: string): SpeechMessage
     }
     case 'notice': {
       const { code, lang } = fields
+      if (code === 'own-voice-ready') return { type: 'own-voice', state: 'ready' }
+      if (code === 'own-voice-rejected') return { type: 'own-voice', state: 'rejected' }
+      if (code === 'own-voice-language') return { type: 'own-voice', state: 'unknown-language' }
       if (code !== 'translation-failed' && code !== 'voice-failed') return { refused: 'it is a notice with a code this build does not know' }
       if (!isLabel(lang)) return noLabel('lang')
       return { type: 'unvoiced', lang, ...UNVOICED[code] }
