@@ -6,11 +6,7 @@
 
 import { isMobileDevice } from '@/hooks/media'
 import captureWorkletUrl from '@/lib/translate/pcm-capture.worklet.ts?worker&url'
-
-export const SAMPLE_RATE = 16_000
-/** Long enough for a good clone; the service needs at least 6 s of it. */
-export const SAMPLE_SECONDS = 15
-export const MIN_SAMPLE_SECONDS = 6
+import { type PcmCapture, SAMPLE_RATE } from '@/lib/translate/sample-recorder'
 
 export type { OwnVoiceSample } from '@/lib/translate/own-voice-store'
 
@@ -43,63 +39,27 @@ export async function unprocessedMicrophone(deviceId: string): Promise<MediaStre
   }
 }
 
-/** Records the microphone until stop() or SAMPLE_SECONDS, at 16 kHz. */
-export class SampleRecorder {
-  private context: AudioContext | null = null
-  private chunks: Int16Array[] = []
-  private samples = 0
-  private finished: ((pcm: Int16Array<ArrayBuffer>) => void) | null = null
-  // stop() before start() (the settings closed while the microphone was
-  // still opening) cancels the recording.
-  private cancelled = false
-
-  private readonly onProgress: (seconds: number) => void
-
-  constructor(onProgress: (seconds: number) => void) {
-    this.onProgress = onProgress
-  }
-
-  async start(track: MediaStreamTrack): Promise<Int16Array<ArrayBuffer>> {
-    if (this.cancelled) return new Int16Array(0)
-    const context = new AudioContext({ sampleRate: SAMPLE_RATE })
-    this.context = context
+/** An AudioContext at 16 kHz with the PCM capture worklet loaded. */
+export async function loadPcmCapture(): Promise<PcmCapture> {
+  const context = new AudioContext({ sampleRate: SAMPLE_RATE })
+  try {
     await context.audioWorklet.addModule(captureWorkletUrl)
-    const source = context.createMediaStreamSource(new MediaStream([track]))
-    const node = new AudioWorkletNode(context, 'pcm-capture')
-    // A worklet only runs while the graph pulls it, so it feeds a muted gain.
-    const mute = context.createGain()
-    mute.gain.value = 0
-    source.connect(node).connect(mute).connect(context.destination)
-
-    const done = new Promise<Int16Array<ArrayBuffer>>((resolve) => {
-      this.finished = resolve
-    })
-    node.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
-      const chunk = new Int16Array(ev.data)
-      this.chunks.push(chunk)
-      this.samples += chunk.length
-      this.onProgress(this.samples / SAMPLE_RATE)
-      if (this.samples >= SAMPLE_SECONDS * SAMPLE_RATE) this.stop()
-    }
-    return done
+  } catch (err) {
+    void context.close()
+    throw new Error(`loading the capture worklet ${captureWorkletUrl}`, { cause: err })
   }
-
-  stop(): void {
-    const finished = this.finished
-    if (!finished) {
-      this.cancelled = true
-      return
-    }
-    this.finished = null
-    void this.context?.close()
-    this.context = null
-    const pcm = new Int16Array(this.samples)
-    let offset = 0
-    for (const chunk of this.chunks) {
-      pcm.set(chunk, offset)
-      offset += chunk.length
-    }
-    this.chunks = []
-    finished(pcm)
+  return {
+    record(track, onChunk) {
+      const source = context.createMediaStreamSource(new MediaStream([track]))
+      const node = new AudioWorkletNode(context, 'pcm-capture')
+      // A worklet only runs while the graph pulls it, so it feeds a muted gain.
+      const mute = context.createGain()
+      mute.gain.value = 0
+      source.connect(node).connect(mute).connect(context.destination)
+      node.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => onChunk(new Int16Array(ev.data))
+    },
+    close() {
+      void context.close()
+    },
   }
 }

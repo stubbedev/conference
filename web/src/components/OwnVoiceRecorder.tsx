@@ -4,14 +4,8 @@ import { Mic, Square, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import {
-  MIN_SAMPLE_SECONDS,
-  SAMPLE_RATE,
-  SAMPLE_SECONDS,
-  SampleRecorder,
-  unprocessedMicrophone,
-  type OwnVoiceSample,
-} from '@/lib/translate/own-voice'
+import { loadPcmCapture, type OwnVoiceSample, unprocessedMicrophone } from '@/lib/translate/own-voice'
+import { MIN_SAMPLE_SECONDS, SAMPLE_RATE, SAMPLE_SECONDS, SampleRecorder } from '@/lib/translate/sample-recorder'
 import { READING_TIPS, readingText } from '@/lib/translate/reading-texts'
 
 export interface OwnVoiceControls {
@@ -51,21 +45,17 @@ export function OwnVoiceRecorder({
   const [recording, setRecording] = useState<SampleRecorder | null>(null)
   const [seconds, setSeconds] = useState(0)
   const [tooShort, setTooShort] = useState(false)
-  const recordingRef = useRef(recording)
+  const recordingRef = useRef<SampleRecorder | null>(null)
   const reading = readingText(lang)
 
-  useEffect(() => {
-    recordingRef.current = recording
-  }, [recording])
-
-  // A recording still running when the settings close is stopped and dropped.
-  useEffect(() => () => recordingRef.current?.stop(), [])
+  useEffect(() => () => recordingRef.current?.discard(), [])
 
   const record = async () => {
     if (!micTrack) return
-    const recorder = new SampleRecorder(setSeconds)
+    const recorder = new SampleRecorder(setSeconds, loadPcmCapture)
     setSeconds(0)
     setTooShort(false)
+    recordingRef.current = recorder
     setRecording(recorder)
     // The voice is made from this recording, so it skips the call's audio
     // processing when the browser allows; otherwise it uses the call's track.
@@ -73,6 +63,7 @@ export function OwnVoiceRecorder({
     void recorder
       .start(raw ?? micTrack)
       .then((pcm) => {
+        if (!pcm) return
         if (pcm.length < MIN_SAMPLE_SECONDS * SAMPLE_RATE) {
           setTooShort(true)
           return
