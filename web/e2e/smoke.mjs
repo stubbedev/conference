@@ -924,7 +924,12 @@ async function checkTooltips(failures, browser) {
   await closed('after clicking away from a keyboard-focused control')
 }
 
+const pageTakesPointer = `document.querySelector('[role="menu"]') === null && getComputedStyle(document.body).pointerEvents !== 'none'`
+
 async function pickFromMoreOptions(failures, label, browser, item) {
+  const settled = await waitFor(browser, pageTakesPointer, Boolean, CONTROL_WAIT_MS)
+  check(failures, label, settled.ok, 'a menu stayed open, or the page kept refusing pointer input')
+  if (!settled.ok) return false
   const more = (await callJs(browser, callBarLayout)).controls.find((c) => c.label === 'More options')
   check(failures, label, more, 'no "More options" button on the call bar')
   if (!more) return false
