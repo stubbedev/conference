@@ -24,6 +24,7 @@ import type { ShareState } from '@/hooks/screen-share'
 import { shortcutKey } from '@/hooks/shortcuts'
 import { unreadBadge } from '@/hooks/side-panel'
 import { blurToggleLabel, type BlurState } from '@/lib/blur-state'
+import { translateToggleLabel } from '@/lib/translate-toggle'
 import { cn } from '@/lib/utils'
 
 interface ControlsBarProps {
@@ -110,7 +111,7 @@ export const ControlsBar = memo(function ControlsBar({
   onToggleFullscreen,
   settings,
 }: ControlsBarProps) {
-  const translateLabel = translating ? 'Stop live translation' : 'Start live translation'
+  const translateLabel = translateToggleLabel(translating)
   const shareLabel = SHARE_LABELS[share]
   const shareIcon = SHARE_ICONS[share]
   const recordLabel = recording ? 'Stop recording' : 'Record the call'

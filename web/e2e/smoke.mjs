@@ -40,6 +40,7 @@ import {
 } from './browser.mjs'
 import { buildServer, parseArgs, serverEnv, startServer } from './server.mjs'
 import { blurToggleLabel } from '../src/lib/blur-state.ts'
+import { translateToggleLabel } from '../src/lib/translate-toggle.ts'
 import { LAYER_RIDS, SCREEN_LAYER_RIDS } from '../src/lib/encodings.ts'
 import {
   clickButtonByTitle,
@@ -1211,7 +1212,7 @@ async function main() {
       const header = document.querySelector('header')
       const text = header ? header.innerText : ''
       return {
-        button: Boolean(document.querySelector('[aria-label="Start live translation"]')),
+        button: Boolean(document.querySelector(${JSON.stringify(`[aria-label="${translateToggleLabel(false)}"]`)})),
         settings: text.includes('Live translation'),
         variables: /[A-Z]+_MODEL/.test(document.body.innerText),
       }

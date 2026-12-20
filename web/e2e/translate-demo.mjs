@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createRoom, evalJs, findChrome, joinRoom, launchChrome, sleep } from './browser.mjs'
+import { translateToggleLabel } from '../src/lib/translate-toggle.ts'
 import { buildServer, repoRoot, shutdown, speechEngines, startServer, track } from './translate-stack.mjs'
 
 const chrome = process.env.CHROME ?? findChrome()
@@ -103,7 +104,7 @@ async function main() {
   await joinRoom(you, room.privUrl)
   await joinRoom(guest, room.url)
   await sleep(3000)
-  await evalJs(you, `document.querySelector('[aria-label="Start live translation"]')?.click()`)
+  await evalJs(you, `document.querySelector(${JSON.stringify(`[aria-label="${translateToggleLabel(false)}"]`)})?.click()`)
 
   const guestName = guestInfo.name.split(' ')[0]
   const how = hear

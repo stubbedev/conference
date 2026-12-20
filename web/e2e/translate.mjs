@@ -4,14 +4,16 @@
 // real voice detection, sessions and protocol; numbered "transcripts",
 // "[lang] …" translations and a tone for a voice), and two headless
 // Chromes whose microphones play an English and a German recording.
-// The host turns translation on, each browser then translates its own
-// speech, and the test checks what each side must get: the host's state
-// reaching "live", subtitles in each listener's language on the other's
-// tile (sent by that speaker), the translated voice arriving as audio,
-// the other-language speaker muted under it, that speaker's own voice
-// coming back once its translator has given up while translation stays
-// on, and translation outliving the host: after the host leaves, a
-// joiner still gets the guest's speech in its own language.
+// The host's call bar fits a 320px phone with translation offered, and
+// the host turns translation on from its "More options" menu; each
+// browser then translates its own speech, and the test checks what each
+// side must get: the host's state reaching "live", subtitles in each
+// listener's language on the other's tile (sent by that speaker), the
+// translated voice arriving as audio, the other-language speaker muted
+// under it, that speaker's own voice coming back once its translator has
+// given up while translation stays on, and translation outliving the
+// host: after the host leaves, a joiner still gets the guest's speech in
+// its own language.
 //
 // A translated voice that stays in the call with nothing to say must
 // give way as well. Against the speech service the test takes the voice
@@ -35,8 +37,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { consoleOf, createRoom, evalJs, findChrome, joinRoom, launchChrome, sleep, stopProcess, waitFor } from './browser.mjs'
+import { consoleOf, createRoom, evalJs, findChrome, joinRoom, launchChrome, sleep, stopProcess, waitFor, waitForCall } from './browser.mjs'
 import { buildServer, repoRoot, serverEnv, startServer } from './server.mjs'
+import { translateToggleLabel } from '../src/lib/translate-toggle.ts'
 
 const chrome = process.env.CHROME ?? findChrome()
 const runtime = process.env.SPEECH_RUNTIME === 'browser' ? 'browser' : 'server'
@@ -169,6 +172,82 @@ const breakTranscription = `(() => {
 })()`
 const mendTranscription = `(() => { window.CompressionStream = window.__CompressionStream })()`
 
+const START_TRANSLATION = translateToggleLabel(false)
+
+// Tailwind's xs breakpoint (22.5rem): below it the call bar has no room
+// for the translate toggle, which moves into "More options"; from it up
+// the toggle is back on the bar. At either width the bar fits the window.
+const CALL_BAR_LAYOUTS = [
+  { width: 360, onBar: true },
+  { width: 320, onBar: false },
+]
+const CALL_BAR_WAIT_MS = 5_000
+
+// Radix opens the menu on pointerdown rather than click.
+const pressMoreOptions = `document.querySelector('button[aria-label="More options"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }))`
+const pressEscape = `document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`
+const menuClosed = `document.querySelector('[role="menu"]') === null`
+
+// Where the control named label shows, on the bar or in the open "More
+// options" menu, and whether the page or the bar scrolls sideways.
+function callBarState(label) {
+  const shown = (el) => el.getClientRects().length > 0
+  const named = (selector) => [...document.querySelectorAll(selector)].some((el) => shown(el) && accessibleName(el) === label)
+  const footer = document.querySelector('footer')
+  return {
+    width: window.innerWidth,
+    pageWidth: document.documentElement.scrollWidth,
+    barWidth: footer.clientWidth,
+    barContentWidth: footer.scrollWidth,
+    controlsRight: Math.max(...[...footer.querySelectorAll('button')].filter(shown).map((b) => Math.ceil(b.getBoundingClientRect().right))),
+    menuOpen: document.querySelector('[role="menu"]') !== null,
+    onBar: named('footer button'),
+    inMenu: named('[role="menuitem"]'),
+  }
+}
+
+const fits = (bar) => bar.pageWidth <= bar.width && bar.barContentWidth <= bar.barWidth && bar.controlsRight <= bar.width
+
+function pickMenuItem(label) {
+  const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.getClientRects().length > 0 && accessibleName(el) === label)
+  item?.click()
+  return item !== undefined
+}
+
+// With live translation offered, the call bar fits a 320px phone: the
+// translate toggle sits on the bar from the xs breakpoint up and in "More
+// options" below it, where picking it starts translation.
+async function startTranslationOnANarrowCallBar(browser) {
+  const { cdp, sessionId } = browser
+  const openMenu = async (label) => {
+    const closed = await waitFor(browser, menuClosed, Boolean, CALL_BAR_WAIT_MS)
+    check(label, closed.ok, 'the "More options" menu stayed open')
+    await evalJs(browser, pressMoreOptions)
+  }
+  try {
+    for (const layout of CALL_BAR_LAYOUTS) {
+      const label = `call bar at ${layout.width}px`
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: layout.width, height: 800, deviceScaleFactor: 1, mobile: false }, sessionId)
+      await openMenu(label)
+      const bar = await waitForCall(
+        browser,
+        callBarState,
+        [START_TRANSLATION],
+        (state) => state.width === layout.width && state.menuOpen && fits(state) && state.onBar === layout.onBar && state.inMenu !== layout.onBar,
+        CALL_BAR_WAIT_MS,
+      )
+      const where = layout.onBar ? 'on the bar and not in "More options"' : 'in "More options" and not on the bar'
+      check(label, bar.ok, `expected no sideways scroll and "${START_TRANSLATION}" ${where}: ${JSON.stringify(bar.value)}`)
+      await evalJs(browser, pressEscape)
+    }
+    await openMenu('start')
+    const picked = await waitForCall(browser, pickMenuItem, [START_TRANSLATION], Boolean, CALL_BAR_WAIT_MS)
+    check('start', picked.ok, `no "${START_TRANSLATION}" item in "More options" at ${CALL_BAR_LAYOUTS.at(-1).width}px`)
+  } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId)
+  }
+}
+
 const consoles = {}
 
 // The guest records its voice on the join screen, so it is in use from its first sentence.
@@ -210,16 +289,16 @@ async function main() {
   const button = await waitFor(
     host,
     `(() => {
-      const button = document.querySelector('[aria-label="Start live translation"]')
+      const button = document.querySelector(${JSON.stringify(`[aria-label="${START_TRANSLATION}"]`)})
       if (!button) return null
       return button.disabled ? 'disabled' : 'enabled'
     })()`,
     (state) => state === 'enabled',
     15_000,
   )
-  check('start', button.ok, `no enabled "Start live translation" button for the host: ${JSON.stringify(button.value)}`)
-  // One click: a second one would toggle translation off again.
-  await evalJs(host, `document.querySelector('[aria-label="Start live translation"]')?.click()`)
+  check('start', button.ok, `no enabled "${START_TRANSLATION}" button for the host: ${JSON.stringify(button.value)}`)
+  // One pick: a second one would toggle translation off again.
+  await startTranslationOnANarrowCallBar(host)
 
   const live = await waitFor(host, header, (text) => text.includes('· live'), TIMEOUT_MS)
   check('host state', live.ok, `badge never reached "live": ${JSON.stringify(live.value)}`)
