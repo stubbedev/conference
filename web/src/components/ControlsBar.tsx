@@ -63,6 +63,8 @@ interface ControlsBarProps {
 const AUTO_HIDE_MS = 3000
 const ROUND = 'size-11 rounded-full [&_svg:not([class*="size-"])]:size-5'
 const SIDE = 'size-10 rounded-full [&_svg:not([class*="size-"])]:size-5'
+const WIDE_ONLY = 'hidden xs:inline-flex'
+const NARROW_ONLY = 'xs:hidden'
 
 const SHARE_LABELS: Record<ShareState, string> = {
   off: 'Share your screen',
@@ -211,7 +213,7 @@ export const ControlsBar = memo(function ControlsBar({
             <Button
               variant={translating ? 'default' : 'secondary'}
               size="icon"
-              className={ROUND}
+              className={cn(ROUND, WIDE_ONLY)}
               onClick={onTranslate}
               aria-pressed={translating}
             >
@@ -231,6 +233,12 @@ export const ControlsBar = memo(function ControlsBar({
             </DropdownMenuTrigger>
           </Hint>
           <DropdownMenuContent side="top" align="center">
+            {canTranslate && (
+              <DropdownMenuItem className={NARROW_ONLY} onSelect={onTranslate}>
+                <Languages />
+                {translateLabel}
+              </DropdownMenuItem>
+            )}
             {canShare && (
               <DropdownMenuItem className="sm:hidden" onSelect={onShare} disabled={share === 'starting'}>
                 {shareIcon}
