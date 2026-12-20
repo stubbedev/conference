@@ -534,6 +534,7 @@ async function waitJoined(browser) {
 }
 
 async function joinReadiness() {
+  if (!document.body) return { stage: 'page load', blocked: false, detail: 'the page has no body yet' }
   const text = document.body.innerText
   const enabled = (label) => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === label && !b.disabled)
   if (enabled('Join call')) return { stage: 'ready', blocked: false, detail: '' }
