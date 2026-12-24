@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -87,23 +88,25 @@ func (slowFirst) speak(_ context.Context, text string, _ language, _ voiceChoice
 func TestALongTranslationIsVoicedInPiecesSentInOrder(t *testing.T) {
 	t.Parallel()
 
-	engines := slowFirst{
-		transcribeFn: echoTranscripts,
-		translateFn:  func(string, language) (string, error) { return longGerman, nil },
-	}
-	opened, out := newOwnVoiceSession(t, "", engines)
+	synctest.Test(t, func(t *testing.T) {
+		engines := slowFirst{
+			transcribeFn: echoTranscripts,
+			translateFn:  func(string, language) (string, error) { return longGerman, nil },
+		}
+		opened, out := newOwnVoiceSession(t, "", engines)
 
-	started := time.Now()
+		started := time.Now()
 
-	english := mustLanguage(t, opened.settings, "en")
-	opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
+		english := mustLanguage(t, opened.settings, "en")
+		opened.translate(t.Context(), opened.speaker, sentence(t, opened, voiceFemale, 1), english, line{seq: 0, text: heardGerman}, nil)
 
-	if got := sentPieces(out); !slices.Equal(got, speechPieces(longGerman)) {
-		t.Fatalf("sent %q, want the pieces in order", got)
-	}
+		if got := sentPieces(out); !slices.Equal(got, speechPieces(longGerman)) {
+			t.Fatalf("sent %q, want the pieces in order", got)
+		}
 
-	// Asked for at once: the whole takes about as long as the slowest piece.
-	if took := time.Since(started); took > time.Duration(utf8.RuneCountInString(longGerman))*time.Millisecond*3/2 {
-		t.Errorf("voicing the pieces took %s, as if one after another", took)
-	}
+		// Asked for at once: the whole takes as long as the slowest piece.
+		if took := time.Since(started); took != time.Duration(utf8.RuneCountInString(longGerman))*time.Millisecond {
+			t.Errorf("voicing the pieces took %s, as if one after another", took)
+		}
+	})
 }

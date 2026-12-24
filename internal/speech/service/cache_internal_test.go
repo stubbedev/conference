@@ -22,7 +22,7 @@ import (
 
 const (
 	cacheRepo   = "owner/model"
-	testStall   = 200 * time.Millisecond
+	testStall   = time.Second
 	waitForTest = 10 * time.Second
 	cacheRoom   = 1 << 20
 
