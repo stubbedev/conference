@@ -52,7 +52,7 @@ async function ensureLoaded(lang: string): Promise<Loaded> {
   try {
     loaded = await firstThatRuns(
       rungs,
-      (rung) => attempting(rung, () => start(rung, lang)),
+      (rung) => attempting(rung.model, rung, () => start(rung, lang)),
       (rung, err) => {
         refused.add(rungKey(rung))
         reportRefused('transcription', rung.model, rung, err)

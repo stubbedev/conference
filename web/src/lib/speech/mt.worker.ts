@@ -84,7 +84,7 @@ async function load(wanted: Export, kind: MtKind): Promise<Model> {
   try {
     return await firstThatRuns(
       rungs,
-      (rung) => attempting(rung, () => start(wanted.model, kind, rung)),
+      (rung) => attempting(wanted.model, rung, () => start(wanted.model, kind, rung)),
       (rung, err) => reportRefused('translation', wanted.model, rung, err),
     )
   } catch (err) {

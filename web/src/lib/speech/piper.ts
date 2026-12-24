@@ -148,7 +148,7 @@ async function session(url: string, model: Uint8Array, gpu: boolean): Promise<or
 
   let refusal: string
   try {
-    return await attemptingGpu(() => ort.InferenceSession.create(model, { executionProviders: ['webgpu', 'wasm'] }))
+    return await attemptingGpu(url, () => ort.InferenceSession.create(model, { executionProviders: ['webgpu', 'wasm'] }))
   } catch (err) {
     if (!fallbackToWasm(err)) throw new Error(`the voice model ${url} could not start: ${errorMessage(err)}`)
     refusal = errorMessage(err)

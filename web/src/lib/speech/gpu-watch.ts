@@ -1,11 +1,11 @@
 export class GpuWatch {
-  private readonly onStall: () => void
+  private readonly onStall: (budgetMs: number) => void
   private timer: ReturnType<typeof setTimeout> | null = null
   private budgetMs = 0
   private lastActivity = 0
   private longestQuiet = 0
 
-  constructor(onStall: () => void) {
+  constructor(onStall: (budgetMs: number) => void) {
     this.onStall = onStall
   }
 
@@ -45,7 +45,7 @@ export class GpuWatch {
     if (this.timer !== null) clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       this.timer = null
-      this.onStall()
+      this.onStall(this.budgetMs)
     }, this.budgetMs)
   }
 }

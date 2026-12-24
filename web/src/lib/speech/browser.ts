@@ -29,7 +29,7 @@ const VAD_BASE = '/vad/'
 const MODEL_CACHE = 'transformers-cache'
 const MEGABYTE = 1e6
 const LOADING_REPORT_MS = 250
-const GPU_HISTORY_KEY = 'speech-gpu-history'
+const GPU_HISTORY_KEY = 'speech-gpu-history-by-model'
 
 interface Expected {
   model: string
@@ -242,22 +242,21 @@ class BrowserEngines implements Engines {
     const known = this.watches.get(purpose)
     if (known) return known
 
-    const watch = new GpuWatch(() => this.gpuStalled(purpose))
+    const watch = new GpuWatch((budgetMs) => this.gpuStalled(purpose, budgetMs))
     this.watches.set(purpose, watch)
     return watch
   }
 
-  private gpuStalled(purpose: Purpose): void {
-    const budget = budgetFor(this.gpuHistory, purpose)
+  private gpuStalled(purpose: Purpose, budgetMs: number): void {
     this.noGpu.add(purpose)
     this.remember(withUnusable(this.gpuHistory, purpose))
-    this.warn(`The GPU stopped responding for ${Math.round(budget / 1000)} s while loading the ${PARTS[purpose]} models, so they run on the CPU until this browser is updated.`)
+    this.warn(`The GPU stopped responding for ${Math.round(budgetMs / 1000)} s while loading the ${PARTS[purpose]} models, so they run on the CPU until this browser is updated.`)
     this.workers.close(purpose)
   }
 
-  private gpuSettled(purpose: Purpose): void {
+  private gpuSettled(purpose: Purpose, key: string, ran: boolean): void {
     const quiet = this.watch(purpose).settled()
-    if (quiet !== null) this.remember(withQuiet(this.gpuHistory, purpose, quiet))
+    if (quiet !== null && ran) this.remember(withQuiet(this.gpuHistory, key, quiet))
   }
 
   private remember(history: GpuHistory<Purpose>): void {
@@ -336,10 +335,10 @@ class BrowserEngines implements Engines {
     this.watch(purpose).active()
     switch (event.event) {
       case 'gpu-started':
-        this.watch(purpose).started(budgetFor(this.gpuHistory, purpose))
+        this.watch(purpose).started(budgetFor(this.gpuHistory, String(event.key)))
         return
       case 'gpu-settled':
-        this.gpuSettled(purpose)
+        this.gpuSettled(purpose, String(event.key), event.ran === true)
         return
       case 'gpu-refused':
         this.gpuRefused.add(purpose)

@@ -411,9 +411,9 @@ a failed download never moves down the ladder, because another export
 would fail the same way. A GPU can also hang without failing, as forced
 WebGPU does in Firefox on Linux, and a hung worker cannot rescue itself.
 So the page watches each GPU attempt and times its longest stretch
-without activity. A GPU it has not seen before gets 60 seconds of quiet;
-one that has loaded these models before gets four times its longest
-earlier stretch, at least 10 seconds. A worker that runs past its budget
+without activity. A model the GPU has not run before gets 60 seconds of
+quiet; one it has gets four times its longest earlier stretch, at least
+10 seconds. A worker that runs past its budget
 is terminated and a new one starts on the CPU. A worker whose GPU refused
 every export also starts over on the CPU in a new worker, because a
 failed WebGPU run can leave the runtime unable to run even the CPU

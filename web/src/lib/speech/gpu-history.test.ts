@@ -18,7 +18,11 @@ test('a GPU seen before gets a budget from its longest quiet stretch, within bou
   assert.equal(budgetFor(withQuiet(history, 'mt', 5_000), 'mt'), 20_000)
   assert.equal(budgetFor(withQuiet(history, 'mt', 100), 'mt'), MIN_GPU_BUDGET_MS)
   assert.equal(budgetFor(withQuiet(history, 'mt', 40_000), 'mt'), FIRST_GPU_BUDGET_MS)
-  assert.equal(budgetFor(withQuiet(history, 'mt', 5_000), 'asr'), FIRST_GPU_BUDGET_MS)
+})
+
+test('a GPU that looked itself up at once, or ran a small model, still gets the first-visit budget for a model it has not run', () => {
+  const history = withQuiet(withQuiet(parseHistory(undefined, 'firefox', PURPOSES), 'adapter', 4), 'owner/small:q4', 900)
+  assert.equal(budgetFor(history, 'owner/large:q4f16'), FIRST_GPU_BUDGET_MS)
 })
 
 test('the longest quiet stretch is kept', () => {
@@ -37,8 +41,8 @@ test('a new browser version or model setup forgets everything', () => {
 })
 
 test('stored values that are not a history are ignored', () => {
-  const history = { setup: 'firefox', quietMs: { mt: 'slow', asr: -1, tts: 4 }, unusable: ['mt', 'gpu'] }
-  assert.deepEqual(parseHistory(history, 'firefox', PURPOSES), { setup: 'firefox', quietMs: { tts: 4 }, unusable: ['mt'] })
+  const history = { setup: 'firefox', quietMs: { 'a/b:q4': 'slow', 'a/c:q4': -1, 'a/d:q4': 4 }, unusable: ['mt', 'gpu'] }
+  assert.deepEqual(parseHistory(history, 'firefox', PURPOSES), { setup: 'firefox', quietMs: { 'a/d:q4': 4 }, unusable: ['mt'] })
   for (const other of [[], 'firefox', 3, null]) {
     assert.deepEqual(parseHistory(other, 'firefox', PURPOSES), { setup: 'firefox', quietMs: {}, unusable: [] })
   }

@@ -1,5 +1,6 @@
 import { browserFetchDeps, headFirstFetch, resilientFetch } from './fetching'
 import { errorMessage } from '../errors'
+import { exportKey } from './models'
 import type { Capabilities, Rung } from './runtime'
 import { notify } from './serve'
 import { webgpuAvailable, webgpuHalves } from './webgpu'
@@ -23,17 +24,21 @@ export function reportLoading(info: ProgressInfo): void {
   notify('loading', { file: `${info.name ?? ''}/${info.file}`, loaded: info.loaded, total: info.total })
 }
 
-export async function attemptingGpu<T>(work: () => Promise<T>): Promise<T> {
-  notify('gpu-started', {})
+/** Runs work on the GPU under the page's watch, which times each kind of work, named by key, on its own. */
+export async function attemptingGpu<T>(key: string, work: () => Promise<T>): Promise<T> {
+  notify('gpu-started', { key })
+  let ran = false
   try {
-    return await work()
+    const done = await work()
+    ran = true
+    return done
   } finally {
-    notify('gpu-settled', {})
+    notify('gpu-settled', { key, ran })
   }
 }
 
-export function attempting<T>(rung: Rung, work: () => Promise<T>): Promise<T> {
-  return rung.device === 'webgpu' ? attemptingGpu(work) : work()
+export function attempting<T>(model: string, rung: Rung, work: () => Promise<T>): Promise<T> {
+  return rung.device === 'webgpu' ? attemptingGpu(exportKey({ model, dtype: rung.dtype }), work) : work()
 }
 
 export function reportWarning(warning: string): void {
@@ -45,8 +50,10 @@ export function webgpuFailed(err: unknown, instead: string): false {
   return false
 }
 
+const ADAPTER = 'adapter'
+
 export function gpuCapabilities(what: string): Promise<Capabilities> {
-  return attemptingGpu(async () => {
+  return attemptingGpu(ADAPTER, async () => {
     const gpu = await webgpuAvailable().catch((err: unknown) => webgpuFailed(err, `${what} runs on the CPU`))
     if (!gpu) return { gpu, halves: false }
     return { gpu, halves: await webgpuHalves().catch((err: unknown) => webgpuFailed(err, `${what} runs without 16-bit floats`)) }
