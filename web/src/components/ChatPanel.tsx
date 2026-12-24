@@ -41,7 +41,7 @@ export const ChatPanel = memo(function ChatPanel({ messages, onSend }: ChatPanel
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1 overflow-hidden">
         <div
           ref={listRef}
           onScroll={onScroll}
