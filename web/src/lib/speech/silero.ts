@@ -14,10 +14,15 @@
 // as the start of the next one. Without that tail a frame is judged out of
 // context and speech scores as noise.
 //
+// Its probabilities fall with the level of the speech, and a microphone
+// without automatic gain loses the start of its sentences that way, so
+// every frame is brought to the level the model hears best first.
+//
 // The model's own shape decides what is fed to it, because the exports in
 // the wild differ: the current one carries a single recurrent state, older
 // ones an LSTM's h and c, and either may declare a sample rate.
 
+import { Leveller } from './level'
 import { ort } from './ort'
 import { toFloat32, withContext } from './pcm'
 import { fixed, known, size } from './tensor'
@@ -50,6 +55,7 @@ export class Silero {
   private readonly carried: Map<string, string>
   private state: Map<string, ort.Tensor>
   private context: Float32Array
+  private readonly leveller = new Leveller()
 
   private constructor(session: ort.InferenceSession, faces: Map<string, readonly number[]>) {
     this.session = session
@@ -102,7 +108,7 @@ export class Silero {
     for (const name of this.session.inputNames) {
       const dims = this.faces.get(name)
       if (name === 'input') {
-        const input = withContext(this.context, toFloat32(frame))
+        const input = withContext(this.context, this.leveller.level(toFloat32(frame)))
         this.context = input.slice(input.length - this.context.length)
         feeds[name] = new ort.Tensor('float32', input, dims)
       } else if (name === 'sr') feeds[name] = new ort.Tensor('int64', fixed(size(dims), RATE), dims)

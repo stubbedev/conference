@@ -7,7 +7,9 @@
 //
 // The audio is fixtures/english.wav, the same recording the speech
 // service's own tests segment: a model that runs but sees nothing is not a
-// working pipeline, so the test checks that real speech is found too.
+// working pipeline, so the test checks that real speech is found too, and
+// that fixtures/fleurs-swedish.wav is cut into the same utterances from a
+// microphone without automatic gain, 46 dB further down.
 //
 // Needs Chrome (CHROME=…) and a built UI (`cd web && npm run build`).
 //
@@ -22,6 +24,8 @@ import { builtWorker, serveSpeechPage, workerProbe } from './speech-page.mjs'
 const chrome = process.env.CHROME ?? findChrome()
 const TIMEOUT_MS = 120_000
 const FRAME = 512
+const QUIETER_DB = 46
+const LONGEST_DIFFERENCE_SECONDS = 0.15
 const dir = mkdtempSync(join(tmpdir(), 'speech-vad-'))
 
 const failures = []
@@ -31,10 +35,11 @@ function check(label, condition, detail) {
 }
 
 const probe = workerProbe(
-  { vad: builtWorker('vad') },
+  { vad: builtWorker('vad'), loud: builtWorker('vad'), quiet: builtWorker('vad') },
   `
   const { ask } = workers.vad
-  await ask({ type: 'init', base: '/vad/', runtime: await fetchRuntime() })
+  const runtime = await fetchRuntime()
+  for (const worker of Object.values(workers)) await worker.ask({ type: 'init', base: '/vad/', runtime })
   const samples = await readWav('/fixtures/english.wav')
   let speech = 0
   for (let i = 0; i < 400 * ${FRAME}; i += ${FRAME}) {
@@ -42,7 +47,16 @@ const probe = workerProbe(
     speech = Math.max(speech, probability)
   }
   const silent = await ask({ type: 'detect', frame: new Int16Array(${FRAME}) })
-  return { speech, silence: silent.probability, isolated: crossOriginIsolated }
+
+  const recorded = await readWav('/fixtures/fleurs-swedish.wav')
+  const utterances = async (worker, pcm) => {
+    await worker.ask({ type: 'audio', pcm })
+    await worker.ask({ type: 'audio', pcm: new Int16Array(16000) })
+    return worker.events.filter(({ kind }) => kind === 'utterance').map(({ audio }) => audio.length / 16000)
+  }
+  const loud = await utterances(workers.loud, recorded)
+  const quiet = await utterances(workers.quiet, recorded.map((sample) => Math.round(sample * 10 ** (-${QUIETER_DB} / 20))))
+  return { speech, silence: silent.probability, isolated: crossOriginIsolated, loud, quiet }
 `,
 )
 
@@ -60,6 +74,11 @@ async function main() {
       check('speech is found', value.speech > 0.5, `highest probability ${value.speech}`)
       check('the page is cross-origin isolated', value.isolated === true, 'the worker runs on one thread')
       check('silence is not', value.silence < 0.2, `probability ${value.silence}`)
+      check(
+        'a quiet recording is cut like a loud one',
+        value.loud.length > 0 && value.quiet.length === value.loud.length && value.quiet.every((seconds, at) => Math.abs(seconds - value.loud[at]) < LONGEST_DIFFERENCE_SECONDS),
+        `utterances of ${value.quiet.join(', ')} s, and loud of ${value.loud.join(', ')} s`,
+      )
     }
 
     console.log(`voice detection: ${JSON.stringify(value)}`)

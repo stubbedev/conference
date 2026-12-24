@@ -1,26 +1,11 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { chrF, FIXTURES, MAX_WORD_ERROR_RATE, MIN_RECORDING_CHRF, MIN_SENTENCE_CHRF, readOracle, scoreTranslations, wordErrorRate } from './fidelity.mjs'
+import { wavFormat } from './wav.mjs'
 
 const oracle = readOracle()
-
-function wavFormat(file) {
-  const bytes = readFileSync(join(FIXTURES, file))
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  let offset = 12
-  while (offset + 8 <= bytes.length) {
-    const id = bytes.toString('latin1', offset, offset + 4)
-    const length = view.getUint32(offset + 4, true)
-    if (id === 'fmt ') {
-      return { format: view.getUint16(offset + 8, true), channels: view.getUint16(offset + 10, true), rate: view.getUint32(offset + 12, true), bits: view.getUint16(offset + 22, true) }
-    }
-    offset += 8 + length + (length % 2)
-  }
-  throw new Error(`${file} has no fmt chunk`)
-}
 
 function variants(reference) {
   return Array.isArray(reference) ? reference : [reference]
@@ -31,7 +16,7 @@ function asSaid(entry, target) {
 }
 
 test('every recording in the oracle is 16 kHz mono 16-bit PCM, as a microphone is captured', () => {
-  for (const { recording } of oracle) assert.deepEqual(wavFormat(recording), { format: 1, channels: 1, rate: 16000, bits: 16 }, recording)
+  for (const { recording } of oracle) assert.deepEqual(wavFormat(join(FIXTURES, recording)), { format: 1, channels: 1, rate: 16000, bits: 16 }, recording)
 })
 
 test('every reference translation lines up with a sentence of its recording', () => {

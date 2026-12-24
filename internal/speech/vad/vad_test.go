@@ -1,7 +1,9 @@
 package vad_test
 
 import (
+	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,6 +92,39 @@ func TestSpeechIsCutIntoUtterances(t *testing.T) {
 				t.Fatalf("utterances hold %d of %d samples, want most of the recording", total, len(pcm))
 			}
 		})
+	}
+}
+
+func TestAQuietRecordingIsCutLikeALoudOne(t *testing.T) {
+	t.Parallel()
+
+	const tolerance = 4 * vad.Rate * 32 / 1000
+
+	for _, name := range []string{"fleurs-english.wav", "fleurs-german.wav", "fleurs-swedish.wav"} {
+		loud := fixture(t, name)
+		want := utterances(t, loud)
+
+		for _, attenuation := range []float64{34, 46} {
+			t.Run(fmt.Sprintf("%s %.0f dB down", name, attenuation), func(t *testing.T) {
+				t.Parallel()
+
+				quiet := make([]int16, len(loud))
+				for i, sample := range loud {
+					quiet[i] = int16(math.Round(float64(sample) * math.Pow(10, -attenuation/20)))
+				}
+
+				got := utterances(t, quiet)
+				if len(got) != len(want) {
+					t.Fatalf("%d utterances, want %d", len(got), len(want))
+				}
+
+				for i := range want {
+					if diff := len(got[i]) - len(want[i]); max(diff, -diff) > tolerance {
+						t.Fatalf("utterance %d is %d samples, want %d", i, len(got[i]), len(want[i]))
+					}
+				}
+			})
+		}
 	}
 }
 

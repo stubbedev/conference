@@ -110,7 +110,9 @@ a fast talker's speech is transcribed in pieces; a piece cut that way is
 subtitled as it comes and held until its speaker has been silent for
 400 ms (or the line reaches 160 characters), and only then translated and
 spoken, whole. When the next piece carries on in lower case, the full stop
-Whisper put before it is dropped.
+Whisper put before it is dropped. Voice detection, here and in the browser
+runtime, hears a quiet microphone brought up to a normal level, so one
+without automatic gain does not lose the start of what is said.
 
 ## Own voice
 

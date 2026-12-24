@@ -68,6 +68,7 @@ type detector interface {
 // for concurrent use.
 type Utterances struct {
 	detector     detector
+	leveller     leveller
 	samples      [frame]float32
 	pending      []int16
 	preroll      []int16
@@ -91,6 +92,7 @@ func New() (*Utterances, error) {
 func detecting(speech detector) *Utterances {
 	return &Utterances{
 		detector:     speech,
+		leveller:     leveller{loudest: silenceDBFS},
 		samples:      [frame]float32{},
 		pending:      make([]int16, 0, frame),
 		preroll:      make([]int16, 0, prerollFrames*frame),
@@ -155,6 +157,8 @@ func (u *Utterances) frame(events []Event, pcm []int16) ([]Event, error) {
 	for i, sample := range pcm {
 		u.samples[i] = float32(sample) / sampleScale
 	}
+
+	u.leveller.level(u.samples[:])
 
 	prob, err := u.detector.Process(u.samples[:])
 	if err != nil {

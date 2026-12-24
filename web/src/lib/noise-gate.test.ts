@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { GATE_CLOSE_DBFS, GATE_OPEN_DBFS, NoiseGate } from './noise-gate.ts'
+import { GATE_ABOVE_FLOOR_DB, GATE_CLOSE_DBFS, GATE_OPEN_DBFS, NoiseGate } from './noise-gate.ts'
 
 const SAMPLE_RATE = 48_000
 const RENDER_QUANTUM = 128
@@ -80,6 +80,29 @@ test('does not open for noise that only starts below the open level', () => {
   const between = (GATE_OPEN_DBFS + GATE_CLOSE_DBFS) / 2
   const output = render(tone(between, 1))
   assert.equal(peakBetween(output, 0, 1), 0)
+})
+
+test('opens for quiet speech over a quieter noise floor', () => {
+  const quiet = GATE_CLOSE_DBFS - 5
+  const input = concat(noise(quiet - 2 * GATE_ABOVE_FLOOR_DB, 0.5), tone(quiet, 0.5))
+  const output = render(input)
+  assert.equal(peakBetween(output, 0, 0.5), 0)
+  assert.ok(Math.abs(peakBetween(output, 0.6, 1) - peakBetween(input, 0.6, 1)) < 1e-4)
+})
+
+test('closes on a noise floor that rises, and stays closed on one that a gain control lifts slowly', () => {
+  const quiet = GATE_CLOSE_DBFS - 25
+  const loud = GATE_CLOSE_DBFS - 3
+  const stepped = render(concat(noise(quiet, 1), noise(loud, 8)))
+  assert.ok(peakBetween(stepped, 8, 9) < amplitude(-100))
+
+  const steps = Array.from({ length: loud - quiet }, (_, step) => noise(quiet + step, 0.5))
+  assert.equal(peakBetween(render(concat(...steps)), 0, steps.length * 0.5), 0)
+})
+
+test('a muted microphone teaches it no noise floor', () => {
+  const muted = new Float32Array(2 * SAMPLE_RATE)
+  assert.equal(peakBetween(render(concat(muted, noise(GATE_CLOSE_DBFS - 8, 1))), 0, 3), 0)
 })
 
 test('rejects a sample rate that cannot drive the timings', () => {
