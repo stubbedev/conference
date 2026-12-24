@@ -446,6 +446,50 @@ func TestBrowserRuntimeChecksTheFallbackModel(t *testing.T) {
 	}
 }
 
+func TestBrowserRuntimeTakesAFallbackForALanguageThatOnlyRunsOnTheCPU(t *testing.T) {
+	t.Parallel()
+
+	const cpuOnly = "owner/german"
+
+	choices := browserChoices()
+	choices.ASR.Fallback = &ModelChoice{Model: baseModel, Dtype: "q4", Languages: map[string]string{"de": cpuOnly}}
+
+	for dtype, available := range map[string]bool{cpuDtype: true, "fp16": false} {
+		files := listed(asrModel, danish, mtModel, baseModel)
+		listModel(files, cpuOnly, kindSeq2Seq, dtype)
+
+		status := browserStatus(t, files, choices)
+		if status.Available != available {
+			t.Errorf("with only a %s export: available %v reason %q, want available %v", dtype, status.Available, status.Reason, available)
+		}
+
+		if !available && !strings.Contains(status.Reason, "asr.fallback.de") {
+			t.Errorf("reason %q, want a refusal naming asr.fallback.de", status.Reason)
+		}
+	}
+}
+
+func TestBrowserRuntimeTakesALanguagesModelInAnyExportItsDevicesRun(t *testing.T) {
+	t.Parallel()
+
+	choices := browserChoices()
+	choices.ASR.Fallback = &ModelChoice{Model: baseModel, Dtype: "q4", Languages: nil}
+
+	for dtype, available := range map[string]bool{"q4": true, cpuDtype: false} {
+		files := listed(asrModel, mtModel, baseModel)
+		listModel(files, danish, kindSeq2Seq, dtype)
+
+		status := browserStatus(t, files, choices)
+		if status.Available != available {
+			t.Errorf("with only a %s export: available %v reason %q, want available %v", dtype, status.Available, status.Reason, available)
+		}
+
+		if !available && !strings.Contains(status.Reason, "asr.da") {
+			t.Errorf("reason %q, want a refusal naming asr.da", status.Reason)
+		}
+	}
+}
+
 func TestBrowserRuntimeNeedsTheKindOfTranslationModel(t *testing.T) {
 	t.Parallel()
 

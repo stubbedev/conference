@@ -5,6 +5,9 @@ export const WASM_PATHS = {
   wasm: '/ort/ort-wasm-simd-threaded.asyncify.wasm',
 }
 
+/** The cache transformers.js keeps the models it downloads in. */
+export const MODEL_CACHE = 'transformers-cache'
+
 const MAX_THREADS = 4
 
 const WORKERS = 4

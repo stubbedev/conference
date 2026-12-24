@@ -3,19 +3,25 @@ import type { DataType } from '@huggingface/transformers'
 
 import { configureTransformers, loadingModel } from './hf'
 import { attempting, expectLoading, gpuCapabilities, reportLoading, reportRefused } from './loading'
-import { asrRungs, exportKey, type AsrChoice, type AsrRung, type AsrTier, type Sizes } from './models'
+import { asrRungs, exportKey, PARAKEET, type AsrChoice, type AsrRung, type AsrTier, type Sizes } from './models'
+import { Parakeet } from './parakeet'
 import { toFloat32 } from './pcm'
 import { errorMessage } from '../errors'
 import { firstThatRuns, type Capabilities } from './runtime'
 import { serve } from './serve'
 import { RATE } from './vad'
-import { parseRuntime } from './wasm'
+import { parseRuntime, type Runtime } from './wasm'
 
 const TOKENS_PER_SECOND = 10
 const TOKEN_SLACK = 10
 const WARM_UP_SECONDS = 1
 
 interface Transcriber {
+  transcribe(audio: Float32Array, lang: string): Promise<string>
+  dispose(): Promise<void>
+}
+
+interface EncoderDecoder {
   (audio: Float32Array, options: { language: string; task: 'transcribe'; max_new_tokens: number }): Promise<{ text: string }>
   dispose(): Promise<void>
 }
@@ -25,7 +31,13 @@ interface Loaded {
   transcriber: Transcriber
 }
 
-let choice: AsrChoice | null = null
+interface Served {
+  base: string
+  runtime: Runtime
+  choice: AsrChoice
+}
+
+let served: Served | null = null
 let capabilities: Capabilities = { gpu: false, halves: false }
 let sizes: Sizes = {}
 let floor: AsrTier = 'primary'
@@ -36,9 +48,13 @@ function rungKey(rung: AsrRung): string {
   return `${rung.device}:${exportKey(rung)}`
 }
 
+function setUp(): Served {
+  if (!served) throw new Error('transcription was asked before it was set up')
+  return served
+}
+
 function rungsLeft(lang: string): AsrRung[] {
-  if (!choice) throw new Error('transcription was asked before it was set up')
-  return asrRungs(choice, lang, capabilities, sizes, floor).filter((rung) => !refused.has(rungKey(rung)))
+  return asrRungs(setUp().choice, lang, capabilities, sizes, floor).filter((rung) => !refused.has(rungKey(rung)))
 }
 
 async function ensureLoaded(lang: string): Promise<Loaded> {
@@ -64,23 +80,36 @@ async function ensureLoaded(lang: string): Promise<Loaded> {
   }
 }
 
-function run(transcriber: Transcriber, audio: Float32Array, lang: string): Promise<{ text: string }> {
-  const seconds = audio.length / RATE
-  return transcriber(audio, { language: lang, task: 'transcribe', max_new_tokens: Math.ceil(seconds * TOKENS_PER_SECOND) + TOKEN_SLACK })
-}
-
-async function start(rung: AsrRung, lang: string): Promise<Loaded> {
-  expectLoading(rung.model, exportKey(rung))
-  const transcriber = (await loadingModel(() =>
+async function loadEncoderDecoder(rung: AsrRung): Promise<Transcriber> {
+  const model = (await loadingModel(() =>
     pipeline('automatic-speech-recognition', rung.model, {
       device: rung.device,
       dtype: rung.dtype as DataType,
       progress_callback: reportLoading,
     }),
-  )) as unknown as Transcriber
+  )) as unknown as EncoderDecoder
+
+  return {
+    transcribe: async (audio, lang) => {
+      const seconds = audio.length / RATE
+      const { text } = await model(audio, { language: lang, task: 'transcribe', max_new_tokens: Math.ceil(seconds * TOKENS_PER_SECOND) + TOKEN_SLACK })
+      return text
+    },
+    dispose: () => model.dispose(),
+  }
+}
+
+function load(rung: AsrRung): Promise<Transcriber> {
+  const { base, runtime } = setUp()
+  return rung.model === PARAKEET ? Parakeet.load(base, rung.model, runtime) : loadEncoderDecoder(rung)
+}
+
+async function start(rung: AsrRung, lang: string): Promise<Loaded> {
+  expectLoading(rung.model, exportKey(rung))
+  const transcriber = await load(rung)
 
   try {
-    await run(transcriber, new Float32Array(RATE * WARM_UP_SECONDS), lang)
+    await transcriber.transcribe(new Float32Array(RATE * WARM_UP_SECONDS), lang)
   } catch (err) {
     await transcriber.dispose()
     throw err
@@ -93,8 +122,8 @@ serve(async (request) => {
 
   switch (request.type) {
     case 'init': {
-      configureTransformers(String(request.base), parseRuntime(request.runtime))
-      choice = request.asr as AsrChoice
+      served = { base: String(request.base), runtime: parseRuntime(request.runtime), choice: request.asr as AsrChoice }
+      configureTransformers(served.base, served.runtime)
       sizes = request.sizes as Sizes
       if (request.gpu) capabilities = await gpuCapabilities('transcription')
       await ensureLoaded(lang)
@@ -103,12 +132,11 @@ serve(async (request) => {
 
     case 'transcribe': {
       const { transcriber } = await ensureLoaded(lang)
-      const { text } = await run(transcriber, toFloat32(request.audio as Int16Array), lang)
-      return [{ text }]
+      return [{ text: await transcriber.transcribe(toFloat32(request.audio as Int16Array), lang) }]
     }
 
     case 'step-down': {
-      if (!choice?.fallback || loaded?.rung.tier === 'fallback') return [{ model: null }]
+      if (!setUp().choice.fallback || loaded?.rung.tier === 'fallback') return [{ model: null }]
       floor = 'fallback'
       const { rung } = await ensureLoaded(lang)
       return [{ model: rung.model }]

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { invented } from '../src/lib/speech/invented.ts'
 import { renderPrompt } from '../src/lib/speech/models.ts'
 import { EARLIER_SENTENCES, Sentences } from '../src/lib/speech/sentences.ts'
-import { MIN_UTTERANCE_SAMPLES } from '../src/lib/speech/vad.ts'
+import { MIN_UTTERANCE_SAMPLES, RATE } from '../src/lib/speech/vad.ts'
 import { languageName } from '../src/lib/translate/languages.ts'
 import { evalJs, findChrome, launchChrome, sleep, stopProcess } from './browser.mjs'
 import { MAX_WORD_ERROR_RATE, MIN_RECORDING_CHRF, MIN_SENTENCE_CHRF, readOracle, scoreTranslations, wordErrorRate } from './fidelity.mjs'
@@ -37,7 +37,6 @@ function transcriptionProbe(chosen) {
   const runtime = await fetchRuntime()
   await workers.vad.ask({ type: 'init', base: '/vad/', runtime })
   const heard = {}
-  let asrReady = false
   for (const { recording, lang } of ${JSON.stringify(oracle.map(({ recording, lang }) => ({ recording, lang })))}) {
     const url = '/fixtures/' + recording
     const samples = await readWav(url)
@@ -47,14 +46,16 @@ function transcriptionProbe(chosen) {
     await workers.vad.ask({ type: 'flush' })
     await workers.vad.ask({ type: 'reset' })
     const ended = workers.vad.events.slice(before).filter((event) => event.event === 'segment' && event.kind !== 'partial')
-    if (!asrReady) {
-      await workers.asr.ask({ type: 'init', gpu: true, base: ${JSON.stringify(chosen.base)}, runtime, asr: ${JSON.stringify(chosen.asr)}, sizes: ${JSON.stringify(chosen.sizes)}, lang })
-      asrReady = true
-    }
+    await workers.asr.ask({ type: 'init', gpu: true, base: ${JSON.stringify(chosen.base)}, runtime, asr: ${JSON.stringify(chosen.asr)}, sizes: ${JSON.stringify(chosen.sizes)}, lang })
     heard[recording] = []
     for (const { kind, audio, cut } of ended) {
       if (kind === 'stopped') heard[recording].push({ kind })
-      else if (audio.length >= ${MIN_UTTERANCE_SAMPLES}) heard[recording].push({ kind, cut, text: (await workers.asr.ask({ type: 'transcribe', audio, lang })).text })
+      else if (audio.length >= ${MIN_UTTERANCE_SAMPLES}) {
+        const seconds = audio.length / ${RATE}
+        const started = performance.now()
+        const { text } = await workers.asr.ask({ type: 'transcribe', audio, lang })
+        heard[recording].push({ kind, cut, text, seconds, took: (performance.now() - started) / 1000 })
+      }
     }
   }
   return { heard }
@@ -93,6 +94,12 @@ async function lines(ended) {
   return finals
 }
 
+function realTimeFactor(ended) {
+  const spoken = ended.filter((segment) => segment.kind !== 'stopped')
+  const total = (field) => spoken.reduce((sum, segment) => sum + segment[field], 0)
+  return total('took') / total('seconds')
+}
+
 async function probe(browser, label, expression) {
   const value = await Promise.race([evalJs(browser, expression), sleep(TIMEOUT_MS).then(() => ({ error: 'timed out' }))])
   if (!value || value.error) throw new Error(`${label}: ${value?.error ?? 'no answer'}`)
@@ -116,7 +123,7 @@ async function main() {
       const said = await lines(heard[expected.recording])
       const transcript = said.join(' ')
       const wer = wordErrorRate(transcript, expected.sentences.join(' '))
-      console.log(`\n${expected.recording}, ${expected.speech} ${source} speech, heard (WER ${(wer * 100).toFixed(1)}%):`)
+      console.log(`\n${expected.recording}, ${expected.speech} ${source} speech, heard (WER ${(wer * 100).toFixed(1)}%, ${realTimeFactor(heard[expected.recording]).toFixed(2)} s for each second spoken):`)
       for (const line of said) console.log(`  ${line}`)
       check(`transcription ${expected.recording}`, wer <= MAX_WORD_ERROR_RATE, `word error rate ${(wer * 100).toFixed(1)}% over ${(MAX_WORD_ERROR_RATE * 100).toFixed(0)}%: ${JSON.stringify(transcript)}`)
       for (const target of Object.keys(expected.translations)) {

@@ -15,8 +15,8 @@
 // the same reason: a sentence should be spoken as soon as it is
 // translated.
 
-import { readBody } from './fetching'
-import { attemptingGpu, fetchRetrying, reportLoading, reportWarning } from './loading'
+import { keptBytes } from './kept'
+import { attemptingGpu, fetchRetrying } from './loading'
 import { ort } from './ort'
 import { phonemeIds, phonemes, readVoiceConfig, speakerId, voiceInputs, type VoiceConfig } from './piper-voice'
 import { errorMessage } from '../errors'
@@ -121,26 +121,10 @@ async function load(base: string, name: string, gpu: boolean): Promise<Voice> {
 
   const config = readVoiceConfig(await response.json())
   const url = modelURL(base, 'piper', `${name}.onnx`)
-  return { config, session: await session(url, await download(url), gpu) }
+  return { config, session: await session(url, await keptBytes(url, VOICES), gpu) }
 }
 
-const VOICE_CACHE = 'conference-voices'
-
-async function download(url: string): Promise<Uint8Array> {
-  const cache = await caches.open(VOICE_CACHE)
-  const cached = await cache.match(url)
-  const response = cached ?? (await fetchRetrying(url))
-  if (!response.ok) throw new Error(`the voice model ${url} could not be fetched: ${response.status} ${response.statusText}`)
-
-  const bytes = await readBody(response, (loaded, total) => reportLoading({ status: 'progress', name: 'piper', file: url, loaded, total }))
-
-  if (!cached) {
-    await cache.put(url, new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } })).catch((err: unknown) => {
-      reportWarning(`The voice model ${url} could not be kept on this device, so it will be downloaded again next time: ${errorMessage(err)}`)
-    })
-  }
-  return bytes
-}
+const VOICES = { cache: 'conference-voices', name: 'piper' }
 
 /** Starts url on the GPU, or on the CPU when this browser's GPU refuses it or is not to be used. */
 async function session(url: string, model: Uint8Array, gpu: boolean): Promise<ort.InferenceSession> {

@@ -8,7 +8,7 @@ import { GpuWatch } from '@/lib/speech/gpu-watch'
 import { Progress } from '@/lib/speech/progress'
 import { Serial } from '@/lib/speech/serial'
 import { parseSegment } from '@/lib/speech/vad'
-import { fetchRuntime, type Runtime } from '@/lib/speech/wasm'
+import { fetchRuntime, MODEL_CACHE, type Runtime } from '@/lib/speech/wasm'
 import { WorkerRpc, type WorkerEvent, type WorkerReply } from '@/lib/speech/worker'
 import { Workers } from '@/lib/speech/workers'
 import { readStored, writeStored } from '@/lib/storage'
@@ -26,7 +26,6 @@ const PARTS: Record<Purpose, LoadingPart> = {
 }
 
 const VAD_BASE = '/vad/'
-const MODEL_CACHE = 'transformers-cache'
 const MEGABYTE = 1e6
 const LOADING_REPORT_MS = 250
 const GPU_HISTORY_KEY = 'speech-gpu-history-by-model'

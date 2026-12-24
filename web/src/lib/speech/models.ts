@@ -57,7 +57,27 @@ export interface AsrRung extends Rung {
 
 export const M2M100 = 'Xenova/m2m100_418M'
 
-const ONLY_EXPORTS: Readonly<Record<string, readonly string[]>> = { [M2M100]: [CPU_DTYPE] }
+export const PARAKEET = 'istupakov/parakeet-tdt-0.6b-v3-onnx'
+
+/** Where the server serves the files of PARAKEET, its models where every encoder-decoder model has them. */
+export const PARAKEET_FILES = {
+  features: 'nemo128.onnx',
+  vocabulary: 'vocab.txt',
+  encoder: 'onnx/encoder_model_quantized.onnx',
+  decoder: 'onnx/decoder_model_merged_quantized.onnx',
+}
+
+/** KBLab's Swedish Whisper models, whose q4f16 exports ONNX Runtime refuses to load. */
+export const KB_WHISPER_SMALL = 'onnx-community/kb-whisper-small-ONNX'
+export const KB_WHISPER_BASE = 'onnx-community/kb-whisper-base-ONNX'
+const KB_WHISPER_EXPORTS = ['q4', CPU_DTYPE]
+
+const ONLY_EXPORTS: Readonly<Record<string, readonly string[]>> = {
+  [M2M100]: [CPU_DTYPE],
+  [PARAKEET]: [CPU_DTYPE],
+  [KB_WHISPER_SMALL]: KB_WHISPER_EXPORTS,
+  [KB_WHISPER_BASE]: KB_WHISPER_EXPORTS,
+}
 
 export function usableExports(model: string): readonly string[] | null {
   return Object.hasOwn(ONLY_EXPORTS, model) ? ONLY_EXPORTS[model] : null
@@ -137,8 +157,10 @@ export function voiceKey(voice: string): string {
   return `piper/${voice}`
 }
 
+const EVERY_GPU: Capabilities = { gpu: true, halves: true }
+
 export function bytesFor(models: SpeechModels, lang: string): number {
-  const asr = asrExport(models.asr, 'primary', lang)
+  const [asr] = asrRungs(models.asr, lang, EVERY_GPU, models.sizes, 'primary')
   const voice = models.voices[lang]
   const keys = [asr ? exportKey(asr) : undefined, loadsUpFront(models.mt) ? exportKey(models.mt) : undefined, voice === undefined ? undefined : voiceKey(voice)]
   return keys.reduce((total, key) => total + (key === undefined ? 0 : (models.sizes[key] ?? 0)), 0)

@@ -45,7 +45,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { M2M100, mtRoute, PIVOT, sharedRun, usableExport, usableExports } from '../src/lib/speech/models.ts'
+import { KB_WHISPER_BASE, KB_WHISPER_SMALL, M2M100, mtRoute, PARAKEET, PARAKEET_FILES, PIVOT, sharedRun, usableExport, usableExports } from '../src/lib/speech/models.ts'
 import { CPU_DTYPE, GPU_LADDER } from '../src/lib/speech/runtime.ts'
 
 const HUB = 'https://huggingface.co'
@@ -54,10 +54,33 @@ const DEFAULT_RETRY_AFTER_S = 60
 const MAX_RETRY_AFTER_S = 330
 const LISTING_PAGE = 1000
 
+const MOONSHINE = 'onnx-community/moonshine-base-ONNX'
+const NB_WHISPER = 'onnx-community/nb-whisper-base-ONNX'
+
+const PARAKEET_LANGUAGES = ['bg', 'hr', 'cs', 'da', 'nl', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'es', 'uk']
+
+// ASR_LANGUAGES are the languages a model of their own transcribes better
+// than ASR does, and FALLBACK_LANGUAGES those one transcribes better than
+// ASR_FALLBACK does on a CPU, faster than they are spoken.
+const ASR = 'onnx-community/whisper-large-v3-turbo'
+const ASR_LANGUAGES = { sv: KB_WHISPER_SMALL }
+
+const ASR_FALLBACK = 'onnx-community/whisper-base'
+const FALLBACK_LANGUAGES = {
+  en: MOONSHINE,
+  sv: KB_WHISPER_BASE,
+  no: NB_WHISPER,
+  ...Object.fromEntries(PARAKEET_LANGUAGES.map((code) => [code, PARAKEET])),
+}
+
 const PINNED = {
-  'onnx-community/whisper-large-v3-turbo': '360ebcde2559d60bb474678be3c1de9ef347d01a',
-  'onnx-community/whisper-base': '27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c',
-  'onnx-community/moonshine-base-ONNX': 'b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad',
+  [ASR]: '360ebcde2559d60bb474678be3c1de9ef347d01a',
+  [ASR_FALLBACK]: '27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c',
+  [MOONSHINE]: 'b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad',
+  [KB_WHISPER_SMALL]: '5177ba59f043488a8bcf102e650ffa8d454aed48',
+  [KB_WHISPER_BASE]: 'c55e1df3a2f5e3abaf0c35abbe3c8dc3189e2195',
+  [NB_WHISPER]: '9bdce3acaeb772f968d0271cab8c72d883123cc9',
+  [PARAKEET]: '14bad591109f9512ad41f964d38c55b3c5d4a67e',
   [M2M100]: '9c374f0b7aca709787cea97b047bfbbd1559d177',
   'onnx-community/translategemma-text-4b-it-ONNX': 'f7874a1ac60758872a4f78aac0df95b17b776994',
   'onnx-community/Qwen2.5-1.5B-Instruct': 'd54957e3af1be04546436e874a60fe386041b244',
@@ -82,6 +105,17 @@ const MODEL_FILES = [
   'tokenizer.json',
   'tokenizer_config.json',
 ]
+
+// SERVED_AS is where a repository that does not lay its files out as
+// transformers.js loads them has the ones a browser needs.
+const SERVED_AS = {
+  [PARAKEET]: {
+    'nemo128.onnx': PARAKEET_FILES.features,
+    'vocab.txt': PARAKEET_FILES.vocabulary,
+    'encoder-model.int8.onnx': PARAKEET_FILES.encoder,
+    'decoder_joint-model.int8.onnx': PARAKEET_FILES.decoder,
+  },
+}
 
 const ONNX_STEMS = {
   seq2seq: ['onnx/encoder_model', 'onnx/decoder_model_merged'],
@@ -140,9 +174,9 @@ function codeList(option, value) {
 export function parseArgs(argv) {
   const options = {
     languages: 'en',
-    asr: 'onnx-community/whisper-large-v3-turbo',
+    asr: ASR,
     'asr-dtype': 'q4f16',
-    'asr-fallback': 'onnx-community/whisper-base',
+    'asr-fallback': ASR_FALLBACK,
     'asr-fallback-dtype': 'q4',
     'mt-kind': 'translator',
     'pair-dtype': 'q4f16',
@@ -264,14 +298,6 @@ async function revisionOf(model) {
   return sha
 }
 
-async function modelExists(model) {
-  const response = await hubFetch(`${HUB}/api/models/${model}`, { method: 'HEAD' })
-  if (response.status === 404 || response.status === 401) return false
-  if (!response.ok) throw new Error(`cannot look up ${model}: ${response.status} ${response.statusText}`)
-
-  return true
-}
-
 export function externalData(tree, name) {
   const shard = (index) => (index === 0 ? `${name}_data` : `${name}_data_${index}`)
   const shards = []
@@ -318,25 +344,26 @@ async function modelFiles(model, kind, dtypes) {
 // export and of whichever exports of the GPU ladder it has. Each file is
 // served under the model's id, as transformers.js asks for it.
 export function treeFiles(model, kind, dtypes, revision, listing, treeURL) {
-  const tree = new Map(listing.filter((entry) => entry.type === 'file').map((entry) => [entry.path, entry]))
+  const servedAs = SERVED_AS[model] ?? {}
+  const tree = new Map(listing.filter((entry) => entry.type === 'file').map((entry) => [servedAs[entry.path] ?? entry.path, entry]))
 
   if (!tree.has('config.json')) throw new Error(`${model} has no config.json at ${revision}: ${treeURL}`)
-  const names = MODEL_FILES.filter((name) => tree.has(name))
+  const names = new Set([...MODEL_FILES, ...Object.values(servedAs)].filter((name) => tree.has(name)))
 
   const required = new Set(dtypes)
   for (const dtype of new Set([...required, ...GPU_LADDER.filter((rung) => usableExport({ model, dtype: rung }))])) {
     try {
-      names.push(...exportNames(tree, model, kind, dtype, revision, treeURL))
+      for (const name of exportNames(tree, model, kind, dtype, revision, treeURL)) names.add(name)
     } catch (err) {
       if (required.has(dtype) || !(err instanceof MissingExport)) throw err
     }
   }
 
-  return names.map((name) => ({
+  return [...names].map((name) => ({
     path: `${model}/${name}`,
     repo: model,
     revision,
-    file: name,
+    file: tree.get(name).path,
     size: tree.get(name).size,
     ...(tree.get(name).lfs?.oid ? { sha256: tree.get(name).lfs.oid } : {}),
   }))
@@ -346,9 +373,22 @@ function exportsFor(dtype, cpu) {
   return cpu ? [dtype, CPU_DTYPE] : [dtype]
 }
 
-function moonshineCandidates(code) {
-  if (code === 'en') return ['onnx-community/moonshine-base-ONNX']
-  return [`onnx-community/moonshine-base-${code}-ONNX`, `onnx-community/moonshine-tiny-${code}-ONNX`]
+const OWN_MODELS = { [ASR]: ASR_LANGUAGES, [ASR_FALLBACK]: FALLBACK_LANGUAGES }
+
+// ownModels is which of languages have a model of their own beside
+// model, and which that is; only the default models have any beside them.
+export function ownModels(model, languages) {
+  const own = OWN_MODELS[model] ?? {}
+  return Object.fromEntries(languages.filter((code) => Object.hasOwn(own, code)).map((code) => [code, own[code]]))
+}
+
+async function ownModelFiles(own, dtypes) {
+  const files = []
+  for (const model of new Set(Object.values(own))) {
+    files.push(...(await modelFiles(model, 'seq2seq', dtypes.filter((dtype) => usableExport({ model, dtype })))))
+  }
+
+  return files
 }
 
 async function listedModels(owner, search) {
@@ -364,21 +404,6 @@ async function listedModels(owner, search) {
   }
 
   return ids
-}
-
-async function moonshineFor(code, dtypes) {
-  for (const model of moonshineCandidates(code)) {
-    if (!(await modelExists(model))) continue
-
-    try {
-      return { model, files: await modelFiles(model, 'seq2seq', dtypes) }
-    } catch (err) {
-      if (!(err instanceof MissingExport)) throw err
-      process.stderr.write(`skipping ${model}: ${err.message}\n`)
-    }
-  }
-
-  return null
 }
 
 const ROMANCE_MODEL = 'Xenova/opus-mt-ROMANCE-en'
@@ -544,24 +569,20 @@ async function main() {
   if (outside.length > 0) throw new Error(`--pair-languages names ${outside.join(', ')}, which --languages does not: ${languages.join(', ')}`)
   if (pairOption && pairLanguages.length < 2) throw new Error(`--pair-languages names ${pairLanguages.join(', ')}, which makes no pair`)
 
-  const fallbackLanguages = {}
+  const asrLanguages = ownModels(asr.model, languages)
+  const fallbackLanguages = fallback ? ownModels(fallback.model, languages) : {}
   const paired = pairOption ? await pairModels(pairLanguages, pairOption.dtype) : { pairs: [], files: [], skipped: [] }
   const pairs = Object.fromEntries(paired.pairs.map(({ pair, model }) => [pair, { model, dtype: pairOption.dtype }]))
 
   const files = [
     ...(await modelFiles(asr.model, 'seq2seq', exportsFor(asr.dtype, fallback === null))),
+    ...(await ownModelFiles(asrLanguages, exportsFor(asr.dtype, fallback === null))),
     ...(await modelFiles(mt.model, mt.kind, exportsFor(mt.dtype, mt.kind === 'seq2seq'))),
   ]
 
   if (fallback) {
     files.push(...(await modelFiles(fallback.model, 'seq2seq', exportsFor(fallback.dtype, true))))
-    for (const code of languages) {
-      const moonshine = await moonshineFor(code, exportsFor(fallback.dtype, true))
-      if (!moonshine) continue
-
-      fallbackLanguages[code] = moonshine.model
-      files.push(...moonshine.files)
-    }
+    files.push(...(await ownModelFiles(fallbackLanguages, exportsFor(fallback.dtype, true))))
   }
 
   if (mt.fallback) files.push(...(await modelFiles(mt.fallback.model, 'seq2seq', exportsFor(mt.fallback.dtype, true))))
@@ -591,6 +612,7 @@ async function main() {
     asr: {
       model: asr.model,
       dtype: asr.dtype,
+      languages: asrLanguages,
       ...(fallback ? { fallback: { ...fallback, languages: fallbackLanguages } } : {}),
     },
     mt: {

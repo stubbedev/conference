@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { asrExport, asrRungs, bytesFor, exportKey, hostedIn, loadsUpFront, mtRoute, mtRungs, renderPrompt, sharedRun, usableExport, type AsrChoice, type Export, type MtChoice, type SharedRun, type SpeechModels } from './models.ts'
+import { asrExport, asrRungs, bytesFor, exportKey, hostedIn, loadsUpFront, mtRoute, mtRungs, KB_WHISPER_SMALL, PARAKEET, renderPrompt, sharedRun, usableExport, type AsrChoice, type Export, type MtChoice, type SharedRun, type SpeechModels } from './models.ts'
 
 const models: SpeechModels = {
   base: '/speech/',
@@ -105,6 +105,16 @@ test('what a member downloads is their transcription model, the translation mode
   assert.equal(bytesFor(models, 'da'), 400 + 1400)
 })
 
+test('a language whose own model lacks the export of the rest downloads and runs the one it has', () => {
+  const asr: AsrChoice = { model: 'a/large', dtype: 'q4f16', languages: { sv: KB_WHISPER_SMALL } }
+  const sizes = { 'a/large:q4f16': 500, [`${KB_WHISPER_SMALL}:q4f16`]: 200, [`${KB_WHISPER_SMALL}:q4`]: 300, 'piper/sv': 0 }
+
+  assert.deepEqual(asrRungs({ ...asr, fallback: { model: 'a/base', dtype: 'q4' } }, 'sv', { gpu: true, halves: true }, sizes, 'primary'), [
+    { device: 'webgpu', dtype: 'q4', model: KB_WHISPER_SMALL, tier: 'primary' },
+  ])
+  assert.equal(bytesFor({ ...models, asr, sizes, voices: {} }, 'sv'), 300)
+})
+
 test('an encoder-decoder model with pairs is not part of what a member downloads up front', () => {
   const paired = { ...models, mt: { kind: 'seq2seq' as const, model: 'Xenova/m2m100_418M', dtype: 'q4f16', pairs: { 'en-de': { model: 'Xenova/opus-mt-en-de', dtype: 'q4f16' } } } }
   assert.equal(loadsUpFront(paired.mt), false)
@@ -114,6 +124,14 @@ test('an encoder-decoder model with pairs is not part of what a member downloads
 test('a shared model with no pairs, and a language model, load up front', () => {
   assert.equal(loadsUpFront({ kind: 'seq2seq', model: 'a/b', dtype: 'q4' }), true)
   assert.equal(loadsUpFront({ kind: 'llm', model: 'a/b', dtype: 'q4', pairs: { 'en-de': { model: 'c/d', dtype: 'q4' } } }), true)
+})
+
+test('a language whose fallback only has an 8-bit export runs it on the CPU, even beside a GPU', () => {
+  const asr: AsrChoice = { model: 'a/large', dtype: 'q4', fallback: { model: 'a/base', dtype: 'q4', languages: { de: PARAKEET } } }
+  const sizes = { 'a/large:q4': 1, 'a/base:q4': 1, 'a/base:q8': 1, [`${PARAKEET}:q8`]: 1 }
+
+  assert.deepEqual(asrRungs(asr, 'de', GPU, sizes, 'fallback'), [{ device: 'wasm', dtype: 'q8', model: PARAKEET, tier: 'fallback' }])
+  assert.deepEqual(asrRungs(asr, 'fr', GPU, sizes, 'fallback').map((rung) => rung.device), ['webgpu', 'wasm'])
 })
 
 test('what is hosted comes from the sizes the server reports', () => {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { externalData, manifestOf, pairReport, parseArgs, planPairs, retryAfterSeconds, treeFiles, voiceFiles } from './fetch-speech-models.mjs'
+import { externalData, manifestOf, ownModels, pairReport, parseArgs, planPairs, retryAfterSeconds, treeFiles, voiceFiles } from './fetch-speech-models.mjs'
+import { PARAKEET, PARAKEET_FILES } from '../src/lib/speech/models.ts'
 
 test('pair languages are their own list beside every language', () => {
   const options = parseArgs(['/srv/models', '--languages=all', '--pair-languages=en, de,da,en', '--pair-dtype=q4'])
@@ -193,6 +194,36 @@ test('m2m100 lists only its 8-bit export, whatever else its repository has', () 
     files.map((file) => file.file),
     ['config.json', 'onnx/encoder_model_quantized.onnx', 'onnx/decoder_model_merged_quantized.onnx'],
   )
+})
+
+test('a language another model transcribes better on a CPU falls back to it, and the rest share one', () => {
+  const { fallback } = parseArgs(['/srv/models'])
+
+  assert.deepEqual(ownModels(fallback.model, ['en', 'de', 'sv', 'no', 'sq']), {
+    en: 'onnx-community/moonshine-base-ONNX',
+    de: PARAKEET,
+    sv: 'onnx-community/kb-whisper-base-ONNX',
+    no: 'onnx-community/nb-whisper-base-ONNX',
+  })
+})
+
+test('Swedish has a model of its own beside the default one, and none beside a model named instead', () => {
+  assert.deepEqual(ownModels(parseArgs(['/srv/models']).asr.model, ['en', 'sv']), { sv: 'onnx-community/kb-whisper-small-ONNX' })
+  assert.deepEqual(ownModels(parseArgs(['/srv/models', '--asr=owner/swedish']).asr.model, ['en', 'sv']), {})
+})
+
+test('Parakeet is served where an encoder-decoder model is, from the files its repository has', () => {
+  const listing = ['config.json', 'vocab.txt', 'nemo128.onnx', 'encoder-model.int8.onnx', 'encoder-model.onnx', 'decoder_joint-model.int8.onnx'].map((path) => ({ type: 'file', path, size: 10 }))
+
+  const files = treeFiles(PARAKEET, 'seq2seq', ['q8'], REVISION, listing, 'tree')
+
+  assert.deepEqual(Object.fromEntries(files.map(({ path, file }) => [path.slice(PARAKEET.length + 1), file])), {
+    'config.json': 'config.json',
+    [PARAKEET_FILES.features]: 'nemo128.onnx',
+    [PARAKEET_FILES.vocabulary]: 'vocab.txt',
+    [PARAKEET_FILES.encoder]: 'encoder-model.int8.onnx',
+    [PARAKEET_FILES.decoder]: 'decoder_joint-model.int8.onnx',
+  })
 })
 
 test('a model without the export asked for is refused by name', () => {

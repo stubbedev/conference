@@ -69,6 +69,12 @@ func dtypeSuffixes() map[string]string {
 	}
 }
 
+// gpuLadder is the exports a browser tries on its GPU, as
+// web/src/lib/speech/runtime.ts orders them.
+func gpuLadder() []string {
+	return []string{"q4f16", "q4", "fp16", "fp32"}
+}
+
 // Kind is how a translation model translates.
 type Kind string
 
@@ -239,13 +245,36 @@ func checkTranscription(files manifest, purpose string, choice ModelChoice, avai
 			return fmt.Errorf("%s %q %w", purpose, code, errModelsLanguage)
 		}
 
-		err = checkExport(files, purpose+"."+code, kindSeq2Seq, Export{Model: choice.Languages[code], Dtype: choice.Dtype}, cpu, sizes)
+		own := languageExport(files, choice, code, cpu)
+
+		err = checkExport(files, purpose+"."+code, kindSeq2Seq, own, cpu, sizes)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// languageExport is the export a language's own model is checked in: the
+// one the shared model has, or else one that runs on the same devices.
+func languageExport(files manifest, choice ModelChoice, code string, cpu bool) Export {
+	own := Export{Model: choice.Languages[code], Dtype: choice.Dtype}
+
+	others := gpuLadder()
+	if cpu {
+		others = []string{cpuDtype}
+	}
+
+	for _, dtype := range append([]string{choice.Dtype}, others...) {
+		if listsExport(files, kindSeq2Seq, Export{Model: own.Model, Dtype: dtype}) {
+			own.Dtype = dtype
+
+			break
+		}
+	}
+
+	return own
 }
 
 func checkTranslation(files manifest, choice MTChoice, available languages, sizes map[string]int64) error {
@@ -361,6 +390,16 @@ func recordListedExports(files manifest, kind Kind, model string, metadata int64
 	}
 
 	return nil
+}
+
+func listsExport(files manifest, kind Kind, export Export) bool {
+	for _, name := range exportFiles(kind, dtypeSuffixes()[export.Dtype]) {
+		if _, ok := files[export.Model+"/"+name]; !ok {
+			return false
+		}
+	}
+
+	return true
 }
 
 func exportKey(model, dtype string) string {

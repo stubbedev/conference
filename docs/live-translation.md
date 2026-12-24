@@ -299,9 +299,13 @@ their files under `files` (left out below):
 {
   "asr": {
     "model": "onnx-community/whisper-large-v3-turbo", "dtype": "q4f16",
+    "languages": { "sv": "onnx-community/kb-whisper-small-ONNX" },
     "fallback": {
       "model": "onnx-community/whisper-base", "dtype": "q4",
-      "languages": { "en": "onnx-community/moonshine-base-ONNX" }
+      "languages": {
+        "en": "onnx-community/moonshine-base-ONNX",
+        "de": "istupakov/parakeet-tdt-0.6b-v3-onnx"
+      }
     }
   },
   "mt": {
@@ -317,11 +321,20 @@ their files under `files` (left out below):
   whisper-large-v3-turbo through transformers.js. `asr.languages` names a
   model a language loads instead of the default one, which is how a room
   with a Danish fine-tune gets one without moving every other language off
-  the shared model. `asr.fallback` is the smaller model a browser steps
-  down to when it cannot keep up, with its own `languages`: a language
-  Moonshine has a model for steps down to it (English, French and
-  Ukrainian among these), since its cost follows the length of what was
-  said rather than Whisper's fixed 30 seconds.
+  the shared model. `asr.fallback` is the model a browser steps down to
+  when it cannot keep up, and the one it runs on the CPU, with its own
+  `languages`. A language's own model is loaded in the export of the rest
+  where it has it, and in whichever it has otherwise.
+- **Transcription without a GPU** is why most languages have a fallback of
+  their own: whisper-base gets nearly every second word of read Swedish
+  wrong. The fetch script gives English Moonshine, Swedish and Norwegian
+  the Whisper of their national libraries, and the 23 other languages it
+  knows NVIDIA's Parakeet TDT 0.6B v3 (CC BY 4.0, 660 MB). Moonshine and
+  Parakeet cost what was said lasts, where Whisper always costs 30 seconds.
+  Parakeet runs on the CPU only, and hears by itself which of its languages
+  is spoken. The languages left (Albanian, Belarusian, Bosnian, Catalan,
+  Icelandic, Luxembourgish, Macedonian, Serbian and Turkish) keep
+  whisper-base.
 - **Translation** (`mt`) is a translator (`"kind": "translator"`), a
   language model trained only to translate and prompted with nothing but
   the two languages, such as TranslateGemma; an encoder-decoder model
@@ -422,6 +435,7 @@ in local storage, so later visits start on the CPU at once until the
 browser version or the model setup changes.
 
 The models are large: whisper-large-v3-turbo at q4f16 is about 570 MB,
+Parakeet about 660 MB,
 TranslateGemma 4B at q4f16 about 2.7 GB (3.1 GB at q4),
 m2m100_418M at q8 about 630 MB, Qwen2.5-1.5B-Instruct at q4f16 about 1.2 GB, a
 pair about 150 MB, and a Piper medium voice about 60 MB per language. A
@@ -451,7 +465,9 @@ node web/scripts/fetch-speech-models.mjs /srv/speech-models --languages=en,de,da
 `--asr`, `--asr-dtype`, `--asr-fallback` (or `none`), `--asr-fallback-dtype`,
 `--mt`, `--mt-dtype` and `--pair-dtype` choose other models and exports.
 The default models are pinned to a commit, so each run lists the same
-bytes; a model the script does not pin, such as a pair, is listed at the
+bytes. The models single languages have for transcription come with the
+default models only: one named with `--asr` or `--asr-fallback` transcribes
+every language itself. A model the script does not pin, such as a pair, is listed at the
 commit its repository is on, which the script names, and the server
 fetches it at that commit until the script is run again.
 
@@ -483,8 +499,7 @@ several speakers speaks with the member's choice where they are named
 female and male, and with its first one otherwise, as Estonian's and
 Serbian's do. Piper has no voice for Belarusian, Bosnian, Croatian,
 Macedonian or Maltese, so those get subtitles only; the script says so
-and carries on. The Moonshine models for the fallback are found the same
-way, by looking for one per language.
+and carries on.
 
 A pair with no model of its own is translated by the multilingual model,
 or through English where both legs have one and the multilingual model
@@ -602,7 +617,9 @@ through a pair and the multilingual model, and speaks with every voice.
 `just e2e-speech-fidelity <model dir>` measures how well they do it:
 the recordings in `fixtures/` go through voice detection,
 transcription and the sentence assembly a meeting uses, and every
-sentence is translated with the sentences before it. Three are
+sentence is translated with the sentences before it. It prints how long
+transcription took for each second spoken, which has to stay under one
+for a browser to keep up. Three are
 synthetic meeting talk; three are people reading six sentences each in
 English, German and Swedish, taken from Google's FLEURS (CC BY 4.0),
 whose reference translations are FLoRes's human translations of the
