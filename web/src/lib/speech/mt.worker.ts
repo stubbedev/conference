@@ -1,6 +1,7 @@
 import { BaseStreamer, pipeline } from '@huggingface/transformers'
 import type { DataType } from '@huggingface/transformers'
 
+import { sentencesIn } from './clauses'
 import { configureTransformers, loadingModel } from './hf'
 import { attempting, expectLoading, gpuCapabilities, reportLoading, reportRefused, reportWarning } from './loading'
 import { exportKey, loadsUpFront, mtRoute, mtRungs, sharedRun, type Export, type MtChoice, type MtKind, type MtRoute, type Sizes } from './models'
@@ -224,9 +225,13 @@ async function translateWith(model: Model, text: string, source: string, target:
   if (type !== 'm2m_100' && type !== 'marian') throw new Error(`a ${type} model is not one this app translates with`)
   const options = type === 'm2m_100' ? { ...limit, src_lang: source, tgt_lang: target } : limit
 
-  const [translated] = await model.run(text, options)
-  if (!translated) throw new Error(`the translation model translated nothing into ${target}`)
-  return translated.translation_text
+  const translated: string[] = []
+  for (const sentence of sentencesIn(text)) {
+    const [answer] = await model.run(sentence, options)
+    if (!answer) throw new Error(`the translation model translated nothing into ${target}`)
+    translated.push(answer.translation_text)
+  }
+  return translated.join(' ')
 }
 
 serve(async (request) => {

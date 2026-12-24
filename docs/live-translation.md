@@ -341,7 +341,9 @@ their files under `files` (left out below):
   it loads it first to find out; one without a GPU it can use knows it
   will not without loading anything. With pairs, a
   translator or encoder-decoder `mt.model` is only downloaded by a member
-  who needs a pair the pairs do not cover.
+  who needs a pair the pairs do not cover. An encoder-decoder model
+  translates a line one sentence at a time, because it was trained on
+  single sentences and drops others from a longer text.
   The pairs and the built-in translator follow no prompt, so a room that
   needs the glossary or the form of address leaves both out. `mt.fallback`
   names the encoder-decoder model a browser translates with when it cannot
