@@ -41,7 +41,7 @@ test('the stand-in segmenter cuts loud audio into an utterance, and flushes the 
     onError: (error) => assert.fail(error),
   })
 
-  segmenter.push(new Int16Array(RATE).fill(8000))
+  segmenter.push(new Int16Array(RATE).fill(8000), 1_000)
   segmenter.flush()
   await new Promise((resolve) => setTimeout(resolve, 10))
 

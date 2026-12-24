@@ -40,7 +40,7 @@ serve(async (request) => {
 
     case 'audio': {
       const model = loaded()
-      report(await segmentation.push(request.pcm as Int16Array, (frame) => model.probability(frame)))
+      report(await segmentation.push(request.pcm as Int16Array, Number(request.at), (frame) => model.probability(frame)))
       return
     }
 

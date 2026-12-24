@@ -26,7 +26,8 @@ export interface TtsEngine {
 }
 
 export interface Segmenter {
-  push(pcm: Int16Array): void
+  /** Listens to pcm, heard at a time on the page's clock. */
+  push(pcm: Int16Array, at: number): void
   flush(): void
   reset(): void
   close(): void

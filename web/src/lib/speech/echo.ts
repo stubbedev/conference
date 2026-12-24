@@ -51,6 +51,11 @@ export class Echoes {
     if (oldest !== undefined) this.played.delete(oldest)
   }
 
+  /** Whether a voice played, or may still have been heard, while said was. */
+  overlap(said: Span): boolean {
+    return [...this.played.values()].some((played) => overlaps(said, played))
+  }
+
   echoes(text: string, said: Span): boolean {
     const words = wordsOf(text)
     if (words.length === 0) return false

@@ -95,7 +95,7 @@ export class LocalTranslator implements Translator {
     this.events = events
     this.engines = engines
     this.capture = new MicCapture({
-      onAudio: (pcm) => this.segmenter.current?.push(new Int16Array(pcm)),
+      onAudio: (pcm) => this.segmenter.current?.push(new Int16Array(pcm), performance.now()),
       onStop: () => this.segmenter.current?.flush(),
     })
   }
@@ -292,10 +292,10 @@ export class LocalTranslator implements Translator {
       return
     }
 
-    const until = performance.now()
+    const { until } = segment
     const heard = { from: until - (segment.audio.length / RATE) * 1000, until }
     if (segment.kind === 'partial') {
-      if (this.queued > 0 || until < this.interimTranscriptionAfter) return
+      if (this.queued > 0 || performance.now() < this.interimTranscriptionAfter || this.echoes.overlap(heard)) return
       this.queue(segment.audio, heard, (text) => this.sentences.partial(text))
       return
     }

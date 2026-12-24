@@ -62,6 +62,14 @@ test('every clause a voice speaks counts toward when it played', () => {
   assert.equal(echoes.echoes('Guten Morgen, sollen wir anfangen?', { from: 7_000, until: 9_500 }), false)
 })
 
+test('what is heard while a voice plays, or just after, overlaps it', () => {
+  const echoes = played('We have to postpone delivery by two weeks.')
+  assert.equal(echoes.overlap({ from: 9_500, until: 10_600 }), true)
+  assert.equal(echoes.overlap({ from: VOICE.until + ECHO_LATENCY_MS, until: 16_000 }), true)
+  assert.equal(echoes.overlap({ from: VOICE.until + ECHO_LATENCY_MS + 1, until: 16_600 }), false)
+  assert.equal(echoes.overlap({ from: 8_000, until: 9_999 }), false)
+})
+
 test('silence and noise transcribed as nothing are never an echo', () => {
   assert.equal(played('Ja.').echoes(' … ', { from: 10_100, until: 10_900 }), false)
 })

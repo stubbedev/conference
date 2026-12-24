@@ -157,7 +157,7 @@ class BrowserEngines implements Engines {
     const channel = this.workers.port('vad')
 
     return {
-      push: (pcm) => channel.post({ type: 'audio', pcm }, [pcm.buffer]),
+      push: (pcm, at) => channel.post({ type: 'audio', pcm, at }, [pcm.buffer]),
       flush: () => channel.post({ type: 'flush' }),
       reset: () => channel.post({ type: 'reset' }),
       close: () => {

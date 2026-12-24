@@ -58,10 +58,10 @@ export class StandInSegmenter implements Segmenter {
     this.events = events
   }
 
-  push(pcm: Int16Array): void {
+  push(pcm: Int16Array, at: number): void {
     this.pending = this.pending
       .then(async () => {
-        for (const segment of await this.segmentation.push(pcm, loudness)) this.events.onSegment(segment)
+        for (const segment of await this.segmentation.push(pcm, at, loudness)) this.events.onSegment(segment)
       })
       .catch((err: unknown) => this.events.onError(asError(err)))
   }

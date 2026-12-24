@@ -581,7 +581,9 @@ machine.
   cancellation does not count a voice the page makes itself as its own
   output, so the microphone picks it up: a sentence a member's browser
   transcribes while it plays a voice, or within 1.5 s after, is dropped
-  when most of its words are the voice's words in the same order. So a
+  when most of its words are the voice's words in the same order. The first
+  words of a sentence are too few to tell by, so what is said while a voice
+  plays gets no interim subtitles, only its final one. So a
   translated voice is never taken for its listener's speech and
   translated back to the member who said it.
 

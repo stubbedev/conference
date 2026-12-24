@@ -164,14 +164,17 @@ export class Utterances {
 
 export const INTERIM_SAMPLES = Math.round(RATE * 0.6)
 
-export type Segment = Ended | { kind: 'partial'; audio: Int16Array }
+type Heard = Extract<Ended, { kind: 'utterance' }> | { kind: 'partial'; audio: Int16Array }
+
+/** What detection found, and when the last of its audio was heard, however long detection took. */
+export type Segment = (Heard & { until: number }) | { kind: 'stopped' }
 
 export function parseSegment(message: Readonly<Record<string, unknown>>): Segment | null {
-  const { kind, audio, cut } = message
+  const { kind, audio, cut, until } = message
   if (kind === 'stopped') return { kind }
-  if (!(audio instanceof Int16Array)) return null
-  if (kind === 'partial') return { kind, audio }
-  if (kind === 'utterance' && (cut === 'silence' || cut === 'pause')) return { kind, audio, cut }
+  if (!(audio instanceof Int16Array) || typeof until !== 'number') return null
+  if (kind === 'partial') return { kind, audio, until }
+  if (kind === 'utterance' && (cut === 'silence' || cut === 'pause')) return { kind, audio, cut, until }
   return null
 }
 
@@ -181,21 +184,23 @@ export class Segmentation {
   private readonly frames = new Frames()
   private readonly utterances = new Utterances()
   private reported = 0
+  private until = 0
 
-  async push(pcm: Int16Array, probability: Probability): Promise<Segment[]> {
+  async push(pcm: Int16Array, at: number, probability: Probability): Promise<Segment[]> {
+    this.until = at
     const segments: Segment[] = []
     for (const frame of this.frames.push(pcm)) {
       const ended = this.utterances.detect(await probability(frame), frame)
       if (ended) {
         this.reported = 0
-        segments.push(ended)
+        segments.push(ended.kind === 'stopped' ? ended : { ...ended, until: at })
         continue
       }
 
       const samples = this.utterances.samples
       if (samples >= MIN_UTTERANCE_SAMPLES && samples - this.reported >= INTERIM_SAMPLES) {
         this.reported = samples
-        segments.push({ kind: 'partial', audio: this.utterances.snapshot() })
+        segments.push({ kind: 'partial', audio: this.utterances.snapshot(), until: at })
       }
     }
     return segments
@@ -204,7 +209,7 @@ export class Segmentation {
   flush(): Segment | null {
     this.reported = 0
     const utterance = this.utterances.flush()
-    return utterance ? { kind: 'utterance', audio: utterance, cut: 'silence' } : null
+    return utterance ? { kind: 'utterance', audio: utterance, cut: 'silence', until: this.until } : null
   }
 
   reset(): void {
