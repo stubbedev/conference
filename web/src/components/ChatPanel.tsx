@@ -98,7 +98,7 @@ export const ChatPanel = memo(function ChatPanel({ messages, onSend }: ChatPanel
       </div>
 
       <form
-        className="flex shrink-0 gap-2 border-t p-3"
+        className="flex shrink-0 items-center gap-2 border-t p-3"
         onSubmit={(event) => {
           event.preventDefault()
           void send()
