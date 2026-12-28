@@ -18,6 +18,7 @@ import type { RoomClient } from '@/lib/sfu'
 import { Awaited } from '@/lib/speech/awaited'
 import { clauses } from '@/lib/speech/clauses'
 import { Echoes, type Span } from '@/lib/speech/echo'
+import { EchoSounds } from '@/lib/speech/echo-sound'
 import type { Engines, Segmenter } from '@/lib/speech/engines'
 import { invented } from '@/lib/speech/invented'
 import { nextRunAt, Pace } from '@/lib/speech/pace'
@@ -78,6 +79,7 @@ export class LocalTranslator implements Translator {
   private interimTranscriptionAfter = 0
   private readonly spoken = new Recent<true>(REMEMBERED_SPOKEN)
   private readonly echoes = new Echoes()
+  private readonly echoSounds = new EchoSounds()
   private readonly voices = new Map<string, MediaStreamTrack>()
   private readonly unvoiced = new Set<string>()
   private readonly voiceless = new Set<string>()
@@ -301,6 +303,10 @@ export class LocalTranslator implements Translator {
     }
 
     if (segment.audio.length < MIN_UTTERANCE_SAMPLES || this.queued >= QUEUED_UTTERANCES) return
+    if (this.echoSounds.echoes(segment.audio, heard)) {
+      this.transcribing = this.transcribing.then(() => this.hold())
+      return
+    }
     const { cut } = segment
     this.queue(segment.audio, heard, (text) => this.sentences.utterance(text, cut), true)
   }
@@ -316,10 +322,10 @@ export class LocalTranslator implements Translator {
           const finished = performance.now()
           this.interimTranscriptionAfter = nextRunAt(finished, finished - started, INTERIM_TRANSCRIPTION_GAP_MS)
         }
-        if (text === null || this.stopped) return
-        const said = line(text)
+        if (this.stopped) return
+        const said = text === null ? null : line(text)
         if (said) this.publish(said)
-        if (utterance && this.sentences.holding) this.holdTimer = setTimeout(() => this.expire(), HOLD_MS)
+        if (utterance) this.hold()
       })
       .catch((error: unknown) => this.untranscribed(error))
       .finally(() => {
@@ -351,6 +357,11 @@ export class LocalTranslator implements Translator {
     const model = await this.engines.stepDown(this.selfPrefs.lang)
     this.pace.reset()
     if (model) this.note(`This device could not transcribe in time, so it now uses the smaller ${model}.`)
+  }
+
+  private hold(): void {
+    this.clearHold()
+    if (!this.stopped && this.sentences.holding) this.holdTimer = setTimeout(() => this.expire(), HOLD_MS)
   }
 
   private clearHold(): void {
@@ -540,11 +551,13 @@ export class LocalTranslator implements Translator {
       const tts = await this.engines.tts(prefs.lang)
       const pending = clauses(text).map((clause) => tts.speak(clause, prefs.lang, prefs.voiceChoice))
       for (const voiced of pending) {
-        const { pcm, rate } = await voiced
+        const sound = await voiced
         if (this.stopped || !this.player) return
-        const { startsIn, endsIn } = this.player.play(speaker, pcm, rate)
+        const { startsIn, endsIn } = this.player.play(speaker, sound.pcm, sound.rate)
         const now = performance.now()
-        this.echoes.play(segId, text, { from: now + startsIn * 1000, until: now + endsIn * 1000 })
+        const played = { from: now + startsIn * 1000, until: now + endsIn * 1000 }
+        this.echoes.play(segId, text, played)
+        this.echoSounds.play(sound, played.from)
         this.setVoiced(speaker, true)
       }
     } catch (error) {
