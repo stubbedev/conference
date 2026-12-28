@@ -51,7 +51,7 @@ export function CallSettings({ open, onOpenChange, className, children }: CallSe
         side="top"
         collisionPadding={8}
         aria-label={SETTINGS_LABEL}
-        className="flex max-h-(--radix-popover-content-available-height) w-80 max-w-[calc(100vw-1rem)] flex-col p-0"
+        className="flex max-h-(--radix-popover-content-available-height) w-80 max-w-[calc(100vw-1rem)] flex-col overflow-hidden p-0"
       >
         {children}
       </PopoverContent>
